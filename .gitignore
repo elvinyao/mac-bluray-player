@@ -1,0 +1,41 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon
+
+# Xcode & SwiftPM
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+*.xccheckout
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+build/
+dist/
+*.app/
+*.dmg
+
+# Local decryption keys / test media (NEVER commit keys or copyrighted media)
+KEYDB.cfg
+keydb.cfg
+*.iso
+*.mkv
+*.m2ts
+*.vob
+BDMV/
+VIDEO_TS/
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*~
