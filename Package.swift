@@ -1,6 +1,38 @@
 // swift-tools-version: 5.10
 
+import Foundation
 import PackageDescription
+
+let env = ProcessInfo.processInfo.environment
+
+/// Resolves the native C library prefix in priority order:
+/// 1. `MAC_BLURAY_DEPS_PREFIX` (custom Phase 1/3 libmpv + libbluray build)
+/// 2. `HOMEBREW_PREFIX`
+/// 3. `/opt/homebrew` (Apple Silicon default)
+/// 4. `/usr/local` (Intel fallback)
+let nativePrefix: String = {
+    if let custom = env["MAC_BLURAY_DEPS_PREFIX"], !custom.isEmpty {
+        return custom
+    }
+    if let brew = env["HOMEBREW_PREFIX"], !brew.isEmpty {
+        return brew
+    }
+    if FileManager.default.fileExists(atPath: "/opt/homebrew/include") {
+        return "/opt/homebrew"
+    }
+    return "/usr/local"
+}()
+
+let nativeIncludePath = "\(nativePrefix)/include"
+let nativeLibPath = "\(nativePrefix)/lib"
+
+let nativeSwiftSettings: [SwiftSetting] = [
+    .unsafeFlags(["-Xcc", "-I\(nativeIncludePath)"])
+]
+
+let nativeLinkerSettings: [LinkerSetting] = [
+    .unsafeFlags(["-L\(nativeLibPath)"])
+]
 
 let package = Package(
     name: "MacBluRayPlayer",
@@ -16,14 +48,12 @@ let package = Package(
     targets: [
         .systemLibrary(
             name: "CLibMPV",
-            pkgConfig: "mpv",
             providers: [
                 .brew(["mpv"])
             ]
         ),
         .systemLibrary(
             name: "CLibBluray",
-            pkgConfig: "libbluray",
             providers: [
                 .brew(["libbluray"])
             ]
@@ -33,14 +63,18 @@ let package = Package(
             dependencies: [
                 "CLibBluray",
                 "CLibMPV"
-            ]
+            ],
+            swiftSettings: nativeSwiftSettings,
+            linkerSettings: nativeLinkerSettings
         ),
         .target(
             name: "PlayerEngine",
             dependencies: [
                 "CLibMPV",
                 "DiscCore"
-            ]
+            ],
+            swiftSettings: nativeSwiftSettings,
+            linkerSettings: nativeLinkerSettings
         ),
         .target(
             name: "DiscTools",
@@ -57,7 +91,9 @@ let package = Package(
             ],
             exclude: [
                 "Resources/Info.plist"
-            ]
+            ],
+            swiftSettings: nativeSwiftSettings,
+            linkerSettings: nativeLinkerSettings
         ),
         .testTarget(
             name: "DiscCoreTests",
@@ -65,7 +101,9 @@ let package = Package(
                 "DiscCore",
                 "PlayerEngine",
                 "DiscTools"
-            ]
+            ],
+            swiftSettings: nativeSwiftSettings,
+            linkerSettings: nativeLinkerSettings
         )
     ]
 )
