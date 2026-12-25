@@ -25,8 +25,9 @@ public enum MPVEngineError: Error, LocalizedError, Sendable {
 }
 
 /// Native macOS playback controller wrapping `libmpv 0.42+`.
-/// Supports Blu-ray `bd://mpls/<id>`, `bd://menu`, DVD `dvd://`, ISO images, and local files,
-/// with automatic `videotoolbox-copy` switching for interlaced Japanese discs and full subtitle/audio control.
+/// Supports Blu-ray `bd://mpls/<id>`, native HDMV/BD-J `bd://menu` + `discnav`, DVD `dvd://`,
+/// ISO images, and local files, with automatic `videotoolbox-copy` switching, conditional HDR
+/// colorspace hint, PGS/ASS HDR peak brightness controls, sleep prevention, and macOS media keys.
 @MainActor
 public final class MPVEngine: ObservableObject, PlaybackEngine {
     @Published public private(set) var mode: PlaybackMode = .title
@@ -34,6 +35,7 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
     @Published public private(set) var isActive: Bool = false
     @Published public private(set) var isLoading: Bool = false
     @Published public private(set) var isPaused: Bool = false
+    @Published public private(set) var isDiscMenuActive: Bool = false
     @Published public private(set) var currentTime: Double = 0
     @Published public private(set) var duration: Double = 0
     @Published public private(set) var volume: Double = 100
@@ -52,7 +54,32 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
     @Published public private(set) var isVideoInterlaced: Bool = false
     @Published public private(set) var activeHardwareDecoder: String = "videotoolbox"
     @Published public private(set) var videoResolution: String = ""
+    @Published public private(set) var hdrTransferMode: HDRTransferMode = .sdr
+    @Published public private(set) var estimatedFPS: Double = 0
+    @Published public private(set) var videoBitrateKbps: Double = 0
+    @Published public private(set) var menuExternalSubtitleWarning: Bool = false
     @Published public private(set) var lastError: String?
+
+    @Published public var showStatsOverlay: Bool = false
+    @Published public var isAlwaysOnTop: Bool = false {
+        didSet {
+            WindowLevelController.setAlwaysOnTop(isAlwaysOnTop)
+        }
+    }
+
+    /// Peak luminance (nits) for PGS/VobSub bitmap subtitles on HDR/XDR displays (`--image-subs-hdr-peak`).
+    @Published public var imageSubsHDRPeak: Double = 120 {
+        didSet {
+            applySubtitleHDRPeaks()
+        }
+    }
+
+    /// Peak luminance (nits) for ASS/SRT text subtitles on HDR/XDR displays (`--sub-hdr-peak`).
+    @Published public var subHDRPeak: Double = 140 {
+        didSet {
+            applySubtitleHDRPeaks()
+        }
+    }
 
     @Published public var deinterlaceMode: DeinterlaceMode = .auto {
         didSet {
@@ -61,6 +88,7 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
     }
 
     public var decryptionBridge: DecryptionBridge = DecryptionBridge()
+    public var bdjBridge: BDJEnvironmentBridge = BDJEnvironmentBridge()
     public var onBeforeShutdown: (() -> Void)?
 
     /// Exposes the raw `mpv_handle` for `MPVOpenGLLayer` render context attachment.
@@ -68,6 +96,8 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
 
     private nonisolated let eventQueue = DispatchQueue(label: "com.elvinyao.mac-bluray-player.mpv-events")
     private var wakeupContext: UnsafeMutableRawPointer?
+    private let sleepManager = SleepAssertionManager()
+    private let nowPlaying = NowPlayingBridge()
 
     private enum ObservedProperty: UInt64 {
         case timePos = 1
@@ -87,6 +117,10 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
         case videoWidth = 15
         case videoHeight = 16
         case mediaTitle = 17
+        case videoGamma = 18
+        case estimatedFPS = 19
+        case videoBitrate = 20
+        case discMenuActive = 21
     }
 
     public init() {}
@@ -109,12 +143,13 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
         #endif
 
         decryptionBridge.applyToProcess()
+        bdjBridge.applyToProcess()
 
         guard let handle = mpv_create() else {
             throw MPVEngineError.handleCreationFailed
         }
 
-        // Core macOS embedded playback defaults.
+        // Core macOS embedded playback defaults (Phase 3 HDR screenshot + safe SDR colorspace default).
         setOption(handle, "vo", "libmpv")
         setOption(handle, "hwdec", "videotoolbox")
         setOption(handle, "keep-open", "yes")
@@ -125,6 +160,8 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
         setOption(handle, "audio-client-name", "MacBluRayPlayer")
         setOption(handle, "osc", "no")
         setOption(handle, "osd-level", "1")
+        setOption(handle, "screenshot-sw", "yes")
+        setOption(handle, "target-colorspace-hint", "no")
 
         let initStatus = mpv_initialize(handle)
         guard initStatus >= 0 else {
@@ -134,16 +171,22 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
 
         self.rawHandle = handle
         self.isReady = true
+        nowPlaying.attach(to: self)
         registerPropertyObservers(handle)
 
         let ctx = Unmanaged.passRetained(self).toOpaque()
         self.wakeupContext = ctx
         mpv_set_wakeup_callback(handle, mpvEngineWakeupCallback, ctx)
         applyDeinterlaceAndHardwareDecoder()
+        applySubtitleHDRPeaks()
     }
 
-    /// Cleanly detaches render context and terminates `libmpv`.
+    /// Cleanly detaches render context, releases sleep assertion, and terminates `libmpv`.
     public func shutdown() {
+        sleepManager.update(preventSleep: false)
+        nowPlaying.updateMetadata(title: "", elapsed: 0, duration: 0, rate: 0, isActive: false)
+        WindowLevelController.setAlwaysOnTop(false)
+
         guard let handle = rawHandle else { return }
         mpv_set_wakeup_callback(handle, nil, nil)
         onBeforeShutdown?()
@@ -168,6 +211,7 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
         guard let handle = rawHandle else { return }
 
         mode = .title
+        menuExternalSubtitleWarning = false
         lastError = nil
         isLoading = true
         isActive = true
@@ -175,14 +219,17 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
         setPropertyString(handle, "disc-menu", "no")
         setPropertyString(handle, "bluray-device", discPath)
         try sendCommand(handle, ["loadfile", MPVPlaybackConfigBuilder.bluRayPlaylistTarget(playlistID: playlistID), "replace"])
+        syncSystemIntegrations()
     }
 
     public func loadBluRayMenu(discPath: String) throws {
         decryptionBridge.applyToProcess()
+        bdjBridge.applyToProcess()
         try initializeIfNeeded()
         guard let handle = rawHandle else { return }
 
         mode = .menu
+        menuExternalSubtitleWarning = false
         lastError = nil
         isLoading = true
         isActive = true
@@ -190,6 +237,7 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
         setPropertyString(handle, "disc-menu", "yes")
         setPropertyString(handle, "bluray-device", discPath)
         try sendCommand(handle, ["loadfile", MPVPlaybackConfigBuilder.bluRayMenuTarget(), "replace"])
+        syncSystemIntegrations()
     }
 
     public func loadDVD(discPath: String) throws {
@@ -197,12 +245,14 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
         guard let handle = rawHandle else { return }
 
         mode = .title
+        menuExternalSubtitleWarning = false
         lastError = nil
         isLoading = true
         isActive = true
 
         setPropertyString(handle, "dvd-device", discPath)
         try sendCommand(handle, ["loadfile", MPVPlaybackConfigBuilder.dvdTarget(), "replace"])
+        syncSystemIntegrations()
     }
 
     public func loadFile(url: URL) throws {
@@ -211,11 +261,33 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
         guard let handle = rawHandle else { return }
 
         mode = .title
+        menuExternalSubtitleWarning = false
         lastError = nil
         isLoading = true
         isActive = true
 
         try sendCommand(handle, ["loadfile", url.path, "replace"])
+        syncSystemIntegrations()
+    }
+
+    // MARK: - Interactive Menu Navigation (Phase 4 — mpv 0.42+ discnav)
+
+    public func sendDiscNav(_ action: DiscNavAction) {
+        guard let handle = rawHandle else { return }
+        _ = try? sendCommand(handle, MPVPlaybackConfigBuilder.discNavCommand(for: action))
+    }
+
+    /// Forwards mouse coordinates inside the player view when interacting with HDMV/BD-J menus.
+    public func handleMenuMouseMove(x: Int, y: Int) {
+        guard mode == .menu, let handle = rawHandle else { return }
+        _ = try? sendCommand(handle, ["mouse", "\(x)", "\(y)"])
+        sendDiscNav(.mouseMove)
+    }
+
+    public func handleMenuMouseClick(x: Int, y: Int) {
+        guard mode == .menu, let handle = rawHandle else { return }
+        _ = try? sendCommand(handle, ["mouse", "\(x)", "\(y)"])
+        sendDiscNav(.mouse)
     }
 
     // MARK: - Transport Controls
@@ -241,11 +313,14 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
         _ = try? sendCommand(handle, ["stop"])
         isActive = false
         isLoading = false
+        isDiscMenuActive = false
+        menuExternalSubtitleWarning = false
         currentTime = 0
         duration = 0
         chapters = []
         audioTracks = []
         subtitleTracks = []
+        syncSystemIntegrations()
     }
 
     public func seek(to seconds: Double) {
@@ -318,6 +393,10 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
 
     public func addExternalSubtitle(url: URL) {
         guard let handle = rawHandle else { return }
+        // Warn about mpv#18481 external ASS timestamp rebasing desync in bd://menu mode.
+        if mode == .menu {
+            menuExternalSubtitleWarning = true
+        }
         _ = try? sendCommand(handle, ["sub-add", url.path, "select"])
     }
 
@@ -350,6 +429,32 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
         setPropertyString(handle, "vf", options.vf)
     }
 
+    private func applyHDRColorspaceHint() {
+        guard let handle = rawHandle else { return }
+        let enableHint = MPVPlaybackConfigBuilder.shouldEnableTargetColorspaceHint(isHDRTransfer: hdrTransferMode.isHDR)
+        setPropertyString(handle, "target-colorspace-hint", enableHint ? "yes" : "no")
+    }
+
+    private func applySubtitleHDRPeaks() {
+        guard let handle = rawHandle else { return }
+        let pgsPeak = MPVPlaybackConfigBuilder.clampedSubtitleHDRPeak(imageSubsHDRPeak)
+        let textPeak = MPVPlaybackConfigBuilder.clampedSubtitleHDRPeak(subHDRPeak)
+        setPropertyString(handle, "image-subs-hdr-peak", "\(pgsPeak)")
+        setPropertyString(handle, "sub-hdr-peak", "\(textPeak)")
+    }
+
+    private func syncSystemIntegrations() {
+        let activelyPlaying = isActive && !isPaused
+        sleepManager.update(preventSleep: activelyPlaying)
+        nowPlaying.updateMetadata(
+            title: mediaTitle,
+            elapsed: currentTime,
+            duration: duration,
+            rate: activelyPlaying ? playbackSpeed : 0,
+            isActive: isActive
+        )
+    }
+
     // MARK: - Event Pumping & Property Observers
 
     private func registerPropertyObservers(_ handle: OpaquePointer) {
@@ -370,6 +475,10 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
         mpv_observe_property(handle, ObservedProperty.videoWidth.rawValue, "video-params/w", MPV_FORMAT_INT64)
         mpv_observe_property(handle, ObservedProperty.videoHeight.rawValue, "video-params/h", MPV_FORMAT_INT64)
         mpv_observe_property(handle, ObservedProperty.mediaTitle.rawValue, "media-title", MPV_FORMAT_STRING)
+        mpv_observe_property(handle, ObservedProperty.videoGamma.rawValue, "video-params/gamma", MPV_FORMAT_STRING)
+        mpv_observe_property(handle, ObservedProperty.estimatedFPS.rawValue, "estimated-vf-fps", MPV_FORMAT_DOUBLE)
+        mpv_observe_property(handle, ObservedProperty.videoBitrate.rawValue, "video-bitrate", MPV_FORMAT_DOUBLE)
+        mpv_observe_property(handle, ObservedProperty.discMenuActive.rawValue, "disc-menu-active", MPV_FORMAT_FLAG)
     }
 
     nonisolated fileprivate func scheduleEventDrain() {
@@ -397,6 +506,7 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
                 isLoading = false
                 refreshTrackList(handle)
                 refreshChapterList(handle)
+                syncSystemIntegrations()
             case MPV_EVENT_END_FILE:
                 isLoading = false
                 if let endPtr = event.data?.assumingMemoryBound(to: mpv_event_end_file.self) {
@@ -406,6 +516,7 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
                         lastError = errCStr.map { String(cString: $0) } ?? "Playback error (\(errCode))"
                     }
                 }
+                syncSystemIntegrations()
             case MPV_EVENT_PROPERTY_CHANGE:
                 guard let propPtr = event.data?.assumingMemoryBound(to: mpv_event_property.self) else { continue }
                 handlePropertyChange(
@@ -434,10 +545,12 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
         case .duration:
             if property.format == MPV_FORMAT_DOUBLE, let ptr = property.data?.assumingMemoryBound(to: Double.self) {
                 duration = ptr.pointee
+                syncSystemIntegrations()
             }
         case .pause:
             if property.format == MPV_FORMAT_FLAG, let ptr = property.data?.assumingMemoryBound(to: Int32.self) {
                 isPaused = ptr.pointee != 0
+                syncSystemIntegrations()
             }
         case .volume:
             if property.format == MPV_FORMAT_DOUBLE, let ptr = property.data?.assumingMemoryBound(to: Double.self) {
@@ -450,6 +563,7 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
         case .speed:
             if property.format == MPV_FORMAT_DOUBLE, let ptr = property.data?.assumingMemoryBound(to: Double.self) {
                 playbackSpeed = ptr.pointee
+                syncSystemIntegrations()
             }
         case .trackList:
             refreshTrackList(handle)
@@ -481,6 +595,7 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
                 if newInterlaced != isVideoInterlaced {
                     isVideoInterlaced = newInterlaced
                     applyDeinterlaceAndHardwareDecoder()
+                    updateResolutionLabel()
                 }
             }
         case .hwdecCurrent:
@@ -504,6 +619,28 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
             if property.format == MPV_FORMAT_STRING,
                let cStrPtr = property.data?.assumingMemoryBound(to: UnsafePointer<CChar>?.self).pointee {
                 mediaTitle = String(cString: cStrPtr)
+                syncSystemIntegrations()
+            }
+        case .videoGamma:
+            if property.format == MPV_FORMAT_STRING,
+               let cStrPtr = property.data?.assumingMemoryBound(to: UnsafePointer<CChar>?.self).pointee {
+                let newTransfer = HDRTransferMode.fromMPVGamma(String(cString: cStrPtr))
+                if newTransfer != hdrTransferMode {
+                    hdrTransferMode = newTransfer
+                    applyHDRColorspaceHint()
+                }
+            }
+        case .estimatedFPS:
+            if property.format == MPV_FORMAT_DOUBLE, let ptr = property.data?.assumingMemoryBound(to: Double.self) {
+                estimatedFPS = ptr.pointee
+            }
+        case .videoBitrate:
+            if property.format == MPV_FORMAT_DOUBLE, let ptr = property.data?.assumingMemoryBound(to: Double.self) {
+                videoBitrateKbps = ptr.pointee / 1000.0
+            }
+        case .discMenuActive:
+            if property.format == MPV_FORMAT_FLAG, let ptr = property.data?.assumingMemoryBound(to: Int32.self) {
+                isDiscMenuActive = ptr.pointee != 0
             }
         }
     }

@@ -79,7 +79,9 @@ let package = Package(
                 .unsafeFlags(["-Xcc", "-DGL_SILENCE_DEPRECATION"])
             ],
             linkerSettings: nativeLinkerSettings + [
-                .linkedFramework("OpenGL")
+                .linkedFramework("OpenGL"),
+                .linkedFramework("IOKit"),
+                .linkedFramework("MediaPlayer")
             ]
         ),
         .target(

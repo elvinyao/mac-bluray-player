@@ -2,6 +2,41 @@ import CLibMPV
 import DiscCore
 import Foundation
 
+/// Interactive Blu-ray / DVD menu navigation commands supported natively by `mpv 0.42.0+` (`discnav`).
+public enum DiscNavAction: String, Sendable, Equatable, CaseIterable {
+    case up
+    case down
+    case left
+    case right
+    case select
+    case menu
+    case popup
+    case mouse
+    case mouseMove = "mouse_move"
+}
+
+/// Detected video transfer curve from `libmpv`'s `video-params/gamma`.
+public enum HDRTransferMode: String, Sendable, Codable, Equatable {
+    case sdr = "SDR"
+    case pq = "HDR10 / PQ"
+    case hlg = "HLG"
+
+    public var isHDR: Bool {
+        self == .pq || self == .hlg
+    }
+
+    public static func fromMPVGamma(_ gamma: String?) -> HDRTransferMode {
+        guard let lower = gamma?.lowercased() else { return .sdr }
+        if lower == "pq" || lower == "smpte2084" || lower == "st2084" {
+            return .pq
+        }
+        if lower == "hlg" || lower == "arib-std-b67" {
+            return .hlg
+        }
+        return .sdr
+    }
+}
+
 /// High-level playback engine abstraction unified on `libmpv 0.42+` for both
 /// Title Mode (`bd://mpls/<playlist_id>`) and Menu Mode (`bd://menu`).
 @MainActor
@@ -13,6 +48,7 @@ public protocol PlaybackEngine: AnyObject {
     func loadBluRayMenu(discPath: String) throws
     func loadDVD(discPath: String) throws
     func loadFile(url: URL) throws
+    func sendDiscNav(_ action: DiscNavAction)
     func pause()
     func resume()
     func togglePause()
@@ -79,6 +115,16 @@ public enum MPVPlaybackConfigBuilder {
     /// Must stay OFF for SDR content to avoid MoltenVK `kCGColorSpaceITUR_709` 2.4 gamma shadow crush.
     public static func shouldEnableTargetColorspaceHint(isHDRTransfer: Bool) -> Bool {
         isHDRTransfer
+    }
+
+    /// Clamps HDR PGS/ASS subtitle peak luminance (nits) to a safe Apple XDR range (10...1000).
+    public static func clampedSubtitleHDRPeak(_ nits: Double) -> Int {
+        Int(min(max(nits.rounded(), 10), 1000))
+    }
+
+    /// Formats a `discnav` command argument list for `mpv 0.42+`.
+    public static func discNavCommand(for action: DiscNavAction) -> [String] {
+        ["discnav", action.rawValue]
     }
 }
 
