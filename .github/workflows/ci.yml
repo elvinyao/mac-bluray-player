@@ -1,0 +1,66 @@
+name: Apple Silicon macOS CI
+
+on:
+  push:
+    branches:
+      - master
+      - main
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & Test (macOS 15 arm64)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print runner environment
+        run: |
+          uname -m
+          sw_vers
+          swift --version
+          brew --version
+
+      - name: Cache Homebrew downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: brew-dl-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup-deps.sh') }}
+          restore-keys: |
+            brew-dl-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Cache SwiftPM build artifacts
+        uses: actions/cache@v4
+        with:
+          path: .build
+          key: spm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Package.swift', 'Sources/**/*.swift', 'Tests/**/*.swift') }}
+          restore-keys: |
+            spm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Package.swift') }}
+            spm-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Homebrew native dependencies
+        run: |
+          chmod +x scripts/setup-deps.sh scripts/build-app.sh
+          ./scripts/setup-deps.sh --ci
+
+      - name: Build SwiftPM targets
+        run: |
+          export PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          swift build
+
+      - name: Run unit tests
+        run: |
+          export PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          swift test --verbose
+
+      - name: Assemble and verify .app bundle
+        run: |
+          ./scripts/build-app.sh --debug
+          test -f build/MacBluRayPlayer.app/Contents/Info.plist
+          test -x build/MacBluRayPlayer.app/Contents/MacOS/MacBluRayPlayer

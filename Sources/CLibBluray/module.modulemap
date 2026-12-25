@@ -1,0 +1,5 @@
+module CLibBluray [system] {
+    header "shim.h"
+    link "bluray"
+    export *
+}
