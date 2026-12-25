@@ -1,0 +1,36 @@
+name: Weekly macOS Health & Drift Check
+
+on:
+  schedule:
+    # Every Monday 09:00 Asia/Tokyo (00:00 UTC)
+    - cron: "0 0 * * 1"
+  workflow_dispatch:
+
+jobs:
+  weekly-health:
+    name: Fresh Build & Script Audit (macOS 15 arm64)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify shell scripts syntax
+        run: |
+          bash -n scripts/setup-deps.sh
+          bash -n scripts/build-app.sh
+          bash -n scripts/build-deps.sh
+
+      - name: Fresh Homebrew install (detect upstream formula drift)
+        run: |
+          chmod +x scripts/setup-deps.sh scripts/build-app.sh
+          ./scripts/setup-deps.sh --ci
+
+      - name: Run full Swift test suite
+        run: |
+          export PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          swift test --verbose
+
+      - name: Verify .app bundle & signature
+        run: |
+          ./scripts/build-app.sh --debug
