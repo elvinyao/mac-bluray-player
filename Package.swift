@@ -75,7 +75,9 @@ let package = Package(
                 "CLibMPV",
                 "DiscCore"
             ],
-            swiftSettings: nativeSwiftSettings,
+            swiftSettings: nativeSwiftSettings + [
+                .unsafeFlags(["-Xcc", "-DGL_SILENCE_DEPRECATION"])
+            ],
             linkerSettings: nativeLinkerSettings + [
                 .linkedFramework("OpenGL")
             ]

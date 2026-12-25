@@ -308,9 +308,7 @@ private func mpvGetOpenGLProcAddress(_ ctx: UnsafeMutableRawPointer?, _ name: Un
     guard let bundle = CFBundleGetBundleWithIdentifier("com.apple.opengl" as CFString) else {
         return nil
     }
-    guard let symbolName = CFStringCreateWithCString(kCFAllocatorDefault, name, CFStringBuiltInEncoding.ASCII.rawValue) else {
-        return nil
-    }
+    let symbolName = String(cString: name) as CFString
     return CFBundleGetFunctionPointerForName(bundle, symbolName)
 }
 
