@@ -45,6 +45,115 @@ final class DiscCoreTests: XCTestCase {
         XCTAssertNil(env.libbdplusPath)
     }
 
+    // MARK: - OpticalDriveMonitor Media Classification
+
+    @MainActor
+    func testOpticalMediaClassification() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: base) }
+
+        // 1. Standard Blu-ray (INDX0200)
+        let bdRoot = base.appendingPathComponent("bd", isDirectory: true)
+        try fm.createDirectory(at: bdRoot.appendingPathComponent("BDMV"), withIntermediateDirectories: true)
+        try Data("INDX0200".utf8).write(to: bdRoot.appendingPathComponent("BDMV/index.bdmv"))
+        XCTAssertEqual(OpticalDriveMonitor.classifyMedia(at: bdRoot), .bluRay)
+
+        // 2. 4K UHD Blu-ray (INDX0300)
+        let uhdRoot = base.appendingPathComponent("uhd", isDirectory: true)
+        try fm.createDirectory(at: uhdRoot.appendingPathComponent("BDMV"), withIntermediateDirectories: true)
+        try Data("INDX0300".utf8).write(to: uhdRoot.appendingPathComponent("BDMV/index.bdmv"))
+        XCTAssertEqual(OpticalDriveMonitor.classifyMedia(at: uhdRoot), .uhdBluRay)
+
+        // 3. DVD-Video (VIDEO_TS)
+        let dvdRoot = base.appendingPathComponent("dvd", isDirectory: true)
+        try fm.createDirectory(at: dvdRoot.appendingPathComponent("VIDEO_TS"), withIntermediateDirectories: true)
+        XCTAssertEqual(OpticalDriveMonitor.classifyMedia(at: dvdRoot), .dvdVideo)
+
+        // 4. Empty directory -> blankDisc
+        let blankRoot = base.appendingPathComponent("blank", isDirectory: true)
+        try fm.createDirectory(at: blankRoot, withIntermediateDirectories: true)
+        XCTAssertEqual(OpticalDriveMonitor.classifyMedia(at: blankRoot), .blankDisc)
+
+        XCTAssertTrue(OpticalDriveMonitor.isOpticalMediaKind("IOBDMedia"))
+        XCTAssertTrue(OpticalDriveMonitor.isOpticalMediaKind("IODVDMedia"))
+        XCTAssertFalse(OpticalDriveMonitor.isOpticalMediaKind("IOHDIXHDDrive"))
+    }
+
+    // MARK: - PlaylistClassifier (Kodi-style Clip Graph & ScreenPass)
+
+    func testPlaylistClassifierJapaneseAnimePlayAllAndEpisodes() {
+        let ep1 = PlaylistTitle(
+            playlistID: 1,
+            durationSeconds: 24 * 60,
+            clips: [PlaylistClip(clipID: "00001", durationSeconds: 24 * 60)]
+        )
+        let ep1Dup = PlaylistTitle(
+            playlistID: 11,
+            durationSeconds: 24 * 60,
+            clips: [PlaylistClip(clipID: "00001", durationSeconds: 24 * 60)]
+        )
+        let ep2 = PlaylistTitle(
+            playlistID: 2,
+            durationSeconds: 24 * 60,
+            clips: [PlaylistClip(clipID: "00002", durationSeconds: 24 * 60)]
+        )
+        let ep3 = PlaylistTitle(
+            playlistID: 3,
+            durationSeconds: 24 * 60,
+            clips: [PlaylistClip(clipID: "00003", durationSeconds: 24 * 60)]
+        )
+        let playAll = PlaylistTitle(
+            playlistID: 0,
+            durationSeconds: 72 * 60,
+            clips: [
+                PlaylistClip(clipID: "00001", durationSeconds: 24 * 60),
+                PlaylistClip(clipID: "00002", durationSeconds: 24 * 60),
+                PlaylistClip(clipID: "00003", durationSeconds: 24 * 60)
+            ]
+        )
+        let ncop = PlaylistTitle(
+            playlistID: 90,
+            durationSeconds: 90,
+            clips: [PlaylistClip(clipID: "00090", durationSeconds: 90)]
+        )
+
+        let (classified, screenPass) = PlaylistClassifier.classify([playAll, ep1, ep1Dup, ep2, ep3, ncop])
+        XCTAssertFalse(screenPass)
+        XCTAssertEqual(classified.count, 5, "Duplicate playlist #11 should be merged into #1")
+
+        let byID = Dictionary(uniqueKeysWithValues: classified.map { ($0.playlistID, $0) })
+        XCTAssertEqual(byID[0]?.category, .playAll)
+        XCTAssertEqual(byID[1]?.category, .episode)
+        XCTAssertEqual(byID[1]?.duplicatePlaylistIDs, [11])
+        XCTAssertEqual(byID[2]?.category, .episode)
+        XCTAssertEqual(byID[3]?.category, .episode)
+        XCTAssertEqual(byID[90]?.category, .extra)
+    }
+
+    func testPlaylistClassifierDetectsScreenPassObfuscation() {
+        var fakePlaylists: [PlaylistTitle] = []
+        for idx in 1...12 {
+            // 12 distinct 2-hour playlists reusing shared segment IDs in scrambled orders.
+            fakePlaylists.append(
+                PlaylistTitle(
+                    playlistID: 100 + idx,
+                    durationSeconds: 115 * 60,
+                    clips: [
+                        PlaylistClip(clipID: "00501", durationSeconds: 30 * 60),
+                        PlaylistClip(clipID: String(format: "%05d", 500 + idx), durationSeconds: 40 * 60),
+                        PlaylistClip(clipID: "00502", durationSeconds: 45 * 60)
+                    ]
+                )
+            )
+        }
+
+        let (classified, screenPass) = PlaylistClassifier.classify(fakePlaylists)
+        XCTAssertTrue(screenPass)
+        XCTAssertTrue(classified.allSatisfy { $0.category == .obfuscated })
+    }
+
     // MARK: - BDMTParser (Japanese metadata + fallback chain)
 
     func testBDMTParserParsesJapaneseXMLWithNamespaces() throws {
@@ -82,7 +191,6 @@ final class DiscCoreTests: XCTestCase {
         try FileManager.default.createDirectory(at: metaDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
-        // Only English metadata present -> should fall back from jpn to eng.
         let engXML = """
         <?xml version="1.0" encoding="utf-8"?>
         <disclib xmlns="urn:BDA:bdmv;disclib">
@@ -97,7 +205,6 @@ final class DiscCoreTests: XCTestCase {
         XCTAssertEqual(resolved.title, "Concert Live 2026")
         XCTAssertEqual(resolved.languageCode, "eng")
 
-        // Remove XML -> should fall back to volume label.
         try FileManager.default.removeItem(at: metaDir.appendingPathComponent("bdmt_eng.xml"))
         let fallback = BDMTParser().resolveMetadata(discRoot: tempRoot, fallbackVolumeLabel: "BDROM_VOL")
         XCTAssertEqual(fallback.title, "BDROM_VOL")
@@ -183,10 +290,9 @@ final class DiscCoreTests: XCTestCase {
             MPVPlaybackConfigBuilder.bluRayTitleURL(playlistID: 12, discPath: "/Volumes/ANIME_BD"),
             "bd://mpls/12//Volumes/ANIME_BD"
         )
-        XCTAssertEqual(
-            MPVPlaybackConfigBuilder.bluRayMenuURL(discPath: "/Volumes/ANIME_BD"),
-            "bd://menu//Volumes/ANIME_BD"
-        )
+        XCTAssertEqual(MPVPlaybackConfigBuilder.bluRayPlaylistTarget(playlistID: 12), "bd://mpls/12")
+        XCTAssertEqual(MPVPlaybackConfigBuilder.bluRayMenuTarget(), "bd://menu")
+        XCTAssertEqual(MPVPlaybackConfigBuilder.dvdTarget(), "dvd://")
         XCTAssertEqual(
             MPVPlaybackConfigBuilder.resolvedHardwareDecoder(isInterlaced: false, deinterlaceMode: .off),
             "videotoolbox"
@@ -199,6 +305,8 @@ final class DiscCoreTests: XCTestCase {
             MPVPlaybackConfigBuilder.resolvedHardwareDecoder(isInterlaced: false, deinterlaceMode: .ivtc24p),
             "videotoolbox-copy"
         )
+        XCTAssertEqual(MPVPlaybackConfigBuilder.deinterlaceOptions(for: .bob60p).deinterlace, "yes")
+        XCTAssertTrue(MPVPlaybackConfigBuilder.deinterlaceOptions(for: .ivtc24p).vf.contains("fieldmatch"))
         XCTAssertFalse(MPVPlaybackConfigBuilder.shouldEnableTargetColorspaceHint(isHDRTransfer: false))
         XCTAssertTrue(MPVPlaybackConfigBuilder.shouldEnableTargetColorspaceHint(isHDRTransfer: true))
     }

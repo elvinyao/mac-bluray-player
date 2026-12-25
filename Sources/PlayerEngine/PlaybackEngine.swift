@@ -11,22 +11,40 @@ public protocol PlaybackEngine: AnyObject {
 
     func loadBluRayPlaylist(playlistID: Int, discPath: String) throws
     func loadBluRayMenu(discPath: String) throws
+    func loadDVD(discPath: String) throws
+    func loadFile(url: URL) throws
     func pause()
     func resume()
+    func togglePause()
     func stop()
 }
 
 /// Pure, unit-testable `libmpv` configuration helpers encoding verified macOS Apple Silicon rules.
 public enum MPVPlaybackConfigBuilder {
-    /// Always open Blu-ray titles via `bd://mpls/<playlist_id>` rather than numeric title index
-    /// to prevent index drift from mpv's `TITLES_RELEVANT` filter.
+    /// Combined URL form when passing disc path inline.
     public static func bluRayTitleURL(playlistID: Int, discPath: String) -> String {
         "bd://mpls/\(playlistID)/\(discPath)"
+    }
+
+    /// Preferred URL form paired with `mpv_set_option_string(mpv, "bluray-device", discPath)`,
+    /// which safely supports spaces and Japanese Unicode characters in `/Volumes/...` names.
+    public static func bluRayPlaylistTarget(playlistID: Int) -> String {
+        "bd://mpls/\(playlistID)"
     }
 
     /// Interactive HDMV / BD-J menu URL supported natively by `mpv 0.42.0+`.
     public static func bluRayMenuURL(discPath: String) -> String {
         "bd://menu/\(discPath)"
+    }
+
+    /// Preferred menu target paired with `bluray-device`.
+    public static func bluRayMenuTarget() -> String {
+        "bd://menu"
+    }
+
+    /// Preferred DVD target paired with `dvd-device`.
+    public static func dvdTarget() -> String {
+        "dvd://"
     }
 
     /// macOS `VideoToolbox` zero-copy has no hardware deinterlacer and silently skips `bwdif`/`IVTC`.

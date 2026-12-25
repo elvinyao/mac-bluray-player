@@ -65,7 +65,9 @@ let package = Package(
                 "CLibMPV"
             ],
             swiftSettings: nativeSwiftSettings,
-            linkerSettings: nativeLinkerSettings
+            linkerSettings: nativeLinkerSettings + [
+                .linkedFramework("DiskArbitration")
+            ]
         ),
         .target(
             name: "PlayerEngine",
@@ -74,7 +76,9 @@ let package = Package(
                 "DiscCore"
             ],
             swiftSettings: nativeSwiftSettings,
-            linkerSettings: nativeLinkerSettings
+            linkerSettings: nativeLinkerSettings + [
+                .linkedFramework("OpenGL")
+            ]
         ),
         .target(
             name: "DiscTools",

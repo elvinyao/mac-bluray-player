@@ -10,6 +10,32 @@ public enum MediaType: String, Sendable, Codable, Equatable {
     case unknown = "Unknown"
 }
 
+/// Software Blu-ray region code passed to `libbluray` (`BLURAY_PLAYER_SETTING_REGION_CODE`).
+public enum BluRayRegion: String, Sendable, Codable, Equatable, CaseIterable {
+    /// Japan, North America, Taiwan, Hong Kong, Korea.
+    case regionA = "A"
+    /// Europe, Africa, Oceania.
+    case regionB = "B"
+    /// China, Russia, Central/South Asia.
+    case regionC = "C"
+
+    public var libblurayMask: UInt32 {
+        switch self {
+        case .regionA: return 1
+        case .regionB: return 2
+        case .regionC: return 4
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .regionA: return "Region A (日本 / 北美 / 港台韩)"
+        case .regionB: return "Region B (欧洲 / 澳新)"
+        case .regionC: return "Region C (中国大陆)"
+        }
+    }
+}
+
 /// Logical classification of a Blu-ray/DVD playlist title.
 public enum TitleCategory: String, Sendable, Codable, Equatable {
     case mainFeature = "Main Feature"
@@ -55,6 +81,7 @@ public struct OpticalDrive: Sendable, Codable, Equatable, Identifiable {
     public let mountPath: String?
     public let volumeName: String?
     public let mediaType: MediaType
+    public let isEjectable: Bool
 
     public init(
         id: String,
@@ -64,7 +91,8 @@ public struct OpticalDrive: Sendable, Codable, Equatable, Identifiable {
         firmwareRevision: String? = nil,
         mountPath: String? = nil,
         volumeName: String? = nil,
-        mediaType: MediaType = .unknown
+        mediaType: MediaType = .unknown,
+        isEjectable: Bool = true
     ) {
         self.id = id
         self.bsdName = bsdName
@@ -74,10 +102,19 @@ public struct OpticalDrive: Sendable, Codable, Equatable, Identifiable {
         self.mountPath = mountPath
         self.volumeName = volumeName
         self.mediaType = mediaType
+        self.isEjectable = isEjectable
+    }
+
+    public var displayTitle: String {
+        if let volumeName, !volumeName.isEmpty {
+            return volumeName
+        }
+        let hw = [vendor, model].filter { !$0.isEmpty }.joined(separator: " ")
+        return hw.isEmpty ? bsdName : hw
     }
 }
 
-/// Thumbnail entry parsed from `BDMV/META/DL/bdmt_*.xml`.
+/// Thumbnail entry parsed from `BDMV/META/DL/bdmt_*.xml` or `libbluray`'s `bd_get_meta`.
 public struct DiscThumbnail: Sendable, Codable, Equatable {
     public let filename: String
     public let size: String?
@@ -110,6 +147,188 @@ public struct DiscMetadata: Sendable, Codable, Equatable {
         self.setNumber = setNumber
         self.totalSets = totalSets
         self.thumbnails = thumbnails
+    }
+}
+
+/// Single M2TS clip segment referenced by a Blu-ray MPLS playlist.
+public struct PlaylistClip: Sendable, Codable, Equatable {
+    public let clipID: String
+    public let durationSeconds: Double
+
+    public init(clipID: String, durationSeconds: Double) {
+        self.clipID = clipID
+        self.durationSeconds = durationSeconds
+    }
+}
+
+/// Chapter marker inside a Blu-ray/DVD playlist or active playback stream.
+public struct ChapterMarker: Sendable, Codable, Equatable, Identifiable {
+    public let id: Int
+    public let title: String
+    public let startSeconds: Double
+    public let durationSeconds: Double
+
+    public init(id: Int, title: String, startSeconds: Double, durationSeconds: Double = 0) {
+        self.id = id
+        self.title = title
+        self.startSeconds = startSeconds
+        self.durationSeconds = durationSeconds
+    }
+}
+
+/// Audio or subtitle track metadata discovered from `libbluray` or live `libmpv`.
+public struct MediaTrack: Sendable, Codable, Equatable, Identifiable {
+    public enum Kind: String, Sendable, Codable, Equatable {
+        case video
+        case audio
+        case subtitle
+    }
+
+    public let id: Int
+    public let kind: Kind
+    public let codec: String
+    public let language: String
+    public let title: String
+    public let isExternal: Bool
+    public let isSelected: Bool
+
+    public init(
+        id: Int,
+        kind: Kind,
+        codec: String = "",
+        language: String = "",
+        title: String = "",
+        isExternal: Bool = false,
+        isSelected: Bool = false
+    ) {
+        self.id = id
+        self.kind = kind
+        self.codec = codec
+        self.language = language
+        self.title = title
+        self.isExternal = isExternal
+        self.isSelected = isSelected
+    }
+
+    public var displayLabel: String {
+        var parts: [String] = []
+        if !title.isEmpty {
+            parts.append(title)
+        }
+        if !language.isEmpty && !title.localizedCaseInsensitiveContains(language) {
+            parts.append(language.uppercased())
+        }
+        if !codec.isEmpty {
+            parts.append(codec)
+        }
+        if isExternal {
+            parts.append("External")
+        }
+        return parts.isEmpty ? "Track #\(id)" : parts.joined(separator: " · ")
+    }
+}
+
+/// Inspected Blu-ray MPLS playlist or DVD title ready for selection in the Disc Browser.
+public struct PlaylistTitle: Sendable, Codable, Equatable, Identifiable {
+    public let id: Int
+    /// Actual MPLS playlist number (e.g., 1 for `00001.mpls`), used in `bd://mpls/<playlistID>`.
+    public let playlistID: Int
+    public let durationSeconds: Double
+    public let category: TitleCategory
+    public let videoSummary: String
+    public let isInterlaced: Bool
+    public let isUHD: Bool
+    public let clips: [PlaylistClip]
+    public let chapters: [ChapterMarker]
+    public let audioTracks: [MediaTrack]
+    public let subtitleTracks: [MediaTrack]
+    public let duplicatePlaylistIDs: [Int]
+
+    public init(
+        id: Int? = nil,
+        playlistID: Int,
+        durationSeconds: Double,
+        category: TitleCategory = .extra,
+        videoSummary: String = "",
+        isInterlaced: Bool = false,
+        isUHD: Bool = false,
+        clips: [PlaylistClip] = [],
+        chapters: [ChapterMarker] = [],
+        audioTracks: [MediaTrack] = [],
+        subtitleTracks: [MediaTrack] = [],
+        duplicatePlaylistIDs: [Int] = []
+    ) {
+        self.id = id ?? playlistID
+        self.playlistID = playlistID
+        self.durationSeconds = durationSeconds
+        self.category = category
+        self.videoSummary = videoSummary
+        self.isInterlaced = isInterlaced
+        self.isUHD = isUHD
+        self.clips = clips
+        self.chapters = chapters
+        self.audioTracks = audioTracks
+        self.subtitleTracks = subtitleTracks
+        self.duplicatePlaylistIDs = duplicatePlaylistIDs
+    }
+
+    public var formattedDuration: String {
+        let total = max(0, Int(durationSeconds.rounded()))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%02d:%02d", m, s)
+    }
+
+    public var mplsFileName: String {
+        String(format: "%05d.mpls", playlistID)
+    }
+}
+
+/// Complete inspection result for a mounted disc, local BDMV/VIDEO_TS folder, or ISO image.
+public struct DiscInspectionResult: Sendable, Codable, Equatable {
+    public let sourceURL: URL
+    public let mediaType: MediaType
+    public let metadata: DiscMetadata
+    public let discID: String?
+    public let titles: [PlaylistTitle]
+    public let aacsDetected: Bool
+    public let aacsHandled: Bool
+    public let bdplusDetected: Bool
+    public let bdplusHandled: Bool
+    public let bdjDetected: Bool
+    public let screenPassSuspected: Bool
+    public let warningMessage: String?
+
+    public init(
+        sourceURL: URL,
+        mediaType: MediaType,
+        metadata: DiscMetadata,
+        discID: String? = nil,
+        titles: [PlaylistTitle] = [],
+        aacsDetected: Bool = false,
+        aacsHandled: Bool = true,
+        bdplusDetected: Bool = false,
+        bdplusHandled: Bool = true,
+        bdjDetected: Bool = false,
+        screenPassSuspected: Bool = false,
+        warningMessage: String? = nil
+    ) {
+        self.sourceURL = sourceURL
+        self.mediaType = mediaType
+        self.metadata = metadata
+        self.discID = discID
+        self.titles = titles
+        self.aacsDetected = aacsDetected
+        self.aacsHandled = aacsHandled
+        self.bdplusDetected = bdplusDetected
+        self.bdplusHandled = bdplusHandled
+        self.bdjDetected = bdjDetected
+        self.screenPassSuspected = screenPassSuspected
+        self.warningMessage = warningMessage
     }
 }
 

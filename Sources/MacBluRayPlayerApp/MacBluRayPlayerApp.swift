@@ -1,102 +1,159 @@
 import DiscCore
-import PlayerEngine
 import SwiftUI
 
 @main
 struct MacBluRayPlayerApp: App {
+    @StateObject private var viewModel = AppViewModel()
+
     var body: some Scene {
         WindowGroup("MacBluRayPlayer") {
-            BootstrapDiagnosticsView()
-                .frame(minWidth: 720, minHeight: 480)
+            MainContentView(viewModel: viewModel)
+                .frame(minWidth: 960, minHeight: 600)
+                .onAppear {
+                    viewModel.start()
+                }
+                .onDisappear {
+                    viewModel.shutdown()
+                }
+                .alert(
+                    "提示",
+                    isPresented: Binding(
+                        get: { viewModel.alertMessage != nil },
+                        set: { if !$0 { viewModel.alertMessage = nil } }
+                    )
+                ) {
+                    Button("确定", role: .cancel) {}
+                } message: {
+                    Text(viewModel.alertMessage ?? "")
+                }
         }
-        .windowResizability(.contentMinSize)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("打开文件夹 / ISO / 视频…") {
+                    viewModel.openLocalSourcePanel()
+                }
+                .keyboardShortcut("o", modifiers: [.command])
+
+                Button("加载外挂字幕…") {
+                    viewModel.openExternalSubtitlePanel()
+                }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
+                .disabled(!viewModel.isShowingPlayer)
+            }
+
+            CommandMenu("播放") {
+                Button(viewModel.engine.isPaused ? "播放" : "暂停") {
+                    viewModel.engine.togglePause()
+                }
+                .keyboardShortcut(.space, modifiers: [])
+                .disabled(!viewModel.isShowingPlayer)
+
+                Button("快退 10 秒") {
+                    viewModel.engine.seekRelative(-10)
+                }
+                .keyboardShortcut(.leftArrow, modifiers: [])
+                .disabled(!viewModel.isShowingPlayer)
+
+                Button("快进 10 秒") {
+                    viewModel.engine.seekRelative(10)
+                }
+                .keyboardShortcut(.rightArrow, modifiers: [])
+                .disabled(!viewModel.isShowingPlayer)
+
+                Divider()
+
+                Button("切换去隔行 / IVTC 模式") {
+                    viewModel.engine.cycleDeinterlaceMode()
+                }
+                .keyboardShortcut("d", modifiers: [])
+                .disabled(!viewModel.isShowingPlayer)
+
+                Button("字幕提前 100ms") {
+                    viewModel.engine.adjustSubtitleDelay(by: -0.1)
+                }
+                .keyboardShortcut("[", modifiers: [])
+                .disabled(!viewModel.isShowingPlayer)
+
+                Button("字幕延后 100ms") {
+                    viewModel.engine.adjustSubtitleDelay(by: 0.1)
+                }
+                .keyboardShortcut("]", modifiers: [])
+                .disabled(!viewModel.isShowingPlayer)
+            }
+        }
     }
 }
 
-private struct BootstrapDiagnosticsView: View {
-    @State private var diagnostics: [DiagnosticItem] = []
-    @State private var mpvProbePassed: Bool = false
+private struct MainContentView: View {
+    @ObservedObject var viewModel: AppViewModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .center, spacing: 12) {
-                Image(systemName: "opticaldisc.fill")
-                    .font(.system(size: 32))
-                    .foregroundStyle(.blue)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("MacBluRayPlayer")
-                        .font(.title2.bold())
-                    Text("Phase 0 Bootstrap · Apple Silicon Native (libmpv + libbluray)")
-                        .font(.subheadline)
+        if viewModel.isShowingPlayer {
+            PlayerView(viewModel: viewModel, engine: viewModel.engine)
+        } else {
+            NavigationSplitView {
+                sidebar
+            } detail: {
+                switch viewModel.selectedDestination {
+                case .doctor:
+                    DoctorView(viewModel: viewModel)
+                case .drive, .localSource, .none:
+                    LibraryHomeView(viewModel: viewModel)
+                }
+            }
+        }
+    }
+
+    private var sidebar: some View {
+        List(selection: $viewModel.selectedDestination) {
+            Section("光驱 (Optical Drives)") {
+                if viewModel.driveMonitor.drives.isEmpty {
+                    Label("未检测到光盘", systemImage: "opticaldisc")
                         .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("Refresh Checks") {
-                    refresh()
-                }
-            }
-
-            Divider()
-
-            HStack(spacing: 12) {
-                Label(
-                    mpvProbePassed ? "libmpv Handle Probe: OK" : "libmpv Handle Probe: Failed",
-                    systemImage: mpvProbePassed ? "checkmark.circle.fill" : "xmark.circle.fill"
-                )
-                .foregroundStyle(mpvProbePassed ? .green : .red)
-                Spacer()
-                Text("GPL-3.0-or-later")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            List(diagnostics) { item in
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: iconName(for: item.severity))
-                        .foregroundStyle(color(for: item.severity))
-                        .padding(.top, 2)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(item.title)
-                            .font(.headline)
-                        Text(item.summary)
-                            .font(.subheadline)
-                        if let detail = item.detail {
-                            Text(detail)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                } else {
+                    ForEach(viewModel.driveMonitor.drives) { drive in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(drive.displayTitle)
+                                    .lineLimit(1)
+                                Text("\(drive.mediaType.rawValue) · \(drive.bsdName)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if drive.isEjectable {
+                                Button {
+                                    viewModel.ejectDrive(drive)
+                                } label: {
+                                    Image(systemName: "eject.fill")
+                                }
+                                .buttonStyle(.plain)
+                                .help("安全退盘")
+                            }
                         }
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            viewModel.inspectDrive(drive)
+                        }
+                        .tag(SidebarDestination.drive(drive.id))
                     }
                 }
-                .padding(.vertical, 4)
             }
-            .listStyle(.inset)
-        }
-        .padding(20)
-        .onAppear {
-            refresh()
-        }
-    }
 
-    private func refresh() {
-        diagnostics = EnvironmentDoctor().runBaselineChecks()
-        mpvProbePassed = MPVRuntimeProbe.verifyHandleLifecycle()
-    }
+            Section("来源与工具") {
+                Button {
+                    viewModel.openLocalSourcePanel()
+                } label: {
+                    Label("打开 BDMV / ISO / 文件…", systemImage: "folder.badge.plus")
+                }
+                .buttonStyle(.plain)
+                .tag(SidebarDestination.localSource)
 
-    private func iconName(for severity: DiagnosticSeverity) -> String {
-        switch severity {
-        case .ok: return "checkmark.circle.fill"
-        case .warning: return "exclamationmark.triangle.fill"
-        case .error: return "xmark.octagon.fill"
-        case .info: return "info.circle.fill"
+                Label("Environment Doctor", systemImage: "stethoscope")
+                    .tag(SidebarDestination.doctor)
+            }
         }
-    }
-
-    private func color(for severity: DiagnosticSeverity) -> Color {
-        switch severity {
-        case .ok: return .green
-        case .warning: return .orange
-        case .error: return .red
-        case .info: return .blue
-        }
+        .listStyle(.sidebar)
+        .navigationSplitViewColumnWidth(min: 220, ideal: 250)
     }
 }
