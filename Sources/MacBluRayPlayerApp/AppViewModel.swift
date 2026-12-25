@@ -9,6 +9,7 @@ import UniformTypeIdentifiers
 public enum SidebarDestination: Hashable {
     case drive(String)
     case localSource
+    case tools
     case doctor
 }
 

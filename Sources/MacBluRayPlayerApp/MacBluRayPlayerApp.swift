@@ -79,6 +79,14 @@ struct MacBluRayPlayerApp: App {
                 }
                 .keyboardShortcut("]", modifiers: [])
                 .disabled(!viewModel.isShowingPlayer)
+
+                Divider()
+
+                Button("显示 / 隐藏播放统计 OSD") {
+                    viewModel.engine.showStatsOverlay.toggle()
+                }
+                .keyboardShortcut("i", modifiers: [])
+                .disabled(!viewModel.isShowingPlayer)
             }
         }
     }
@@ -97,6 +105,8 @@ private struct MainContentView: View {
                 switch viewModel.selectedDestination {
                 case .doctor:
                     DoctorView(viewModel: viewModel)
+                case .tools:
+                    ToolsView(viewModel: viewModel)
                 case .drive, .localSource, .none:
                     LibraryHomeView(viewModel: viewModel)
                 }
@@ -148,6 +158,9 @@ private struct MainContentView: View {
                 }
                 .buttonStyle(.plain)
                 .tag(SidebarDestination.localSource)
+
+                Label("翻录与刻录工作台", systemImage: "flame")
+                    .tag(SidebarDestination.tools)
 
                 Label("Environment Doctor", systemImage: "stethoscope")
                     .tag(SidebarDestination.doctor)
