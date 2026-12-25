@@ -2,14 +2,16 @@ import DiscCore
 import PlayerEngine
 import SwiftUI
 
-/// Native player view embedding `MPVVideoView` with floating HUD, chapter scrubber,
-/// track/subtitle popover, and collapsible episode/chapter drawer.
+/// Native player view embedding `MPVVideoView` with floating HUD, Phase 3 Stats OSD & Always-on-Top,
+/// Phase 4 unified `libmpv 0.42+` BD-J/HDMV Menu Mode D-Pad + 1-click Title Mode fallback,
+/// and Chinese troubleshooting error overlay.
 struct PlayerView: View {
     @ObservedObject var viewModel: AppViewModel
     @ObservedObject var engine: MPVEngine
 
     @State private var showTrackPopover = false
     @State private var showPlaylistDrawer = false
+    @State private var showMenuRemote = false
     @State private var isScrubbing = false
     @State private var scrubTime: Double = 0
 
@@ -20,6 +22,18 @@ struct PlayerView: View {
 
                 MPVVideoView(engine: engine) { subtitleURL in
                     engine.addExternalSubtitle(url: subtitleURL)
+                }
+
+                if engine.showStatsOverlay {
+                    VStack {
+                        HStack {
+                            statsOSDCard
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                    .padding(.top, 78)
+                    .padding(.leading, 16)
                 }
 
                 if engine.isLoading {
@@ -71,9 +85,22 @@ struct PlayerView: View {
                     .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 12))
                 }
 
-                VStack {
+                VStack(spacing: 10) {
                     topHUD
+
+                    if engine.menuExternalSubtitleWarning {
+                        menuSubtitleWarningBanner
+                    }
+
                     Spacer()
+
+                    if engine.mode == .menu && (showMenuRemote || engine.isDiscMenuActive) {
+                        HStack {
+                            Spacer()
+                            bdMenuRemotePad
+                        }
+                    }
+
                     bottomHUD
                 }
                 .padding(16)
@@ -88,8 +115,76 @@ struct PlayerView: View {
         }
     }
 
+    private var statsOSDCard: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Playback Stats (I)")
+                .font(.system(.caption, design: .monospaced).bold())
+                .foregroundStyle(.yellow)
+            Text("Resolution: \(engine.videoResolution.isEmpty ? "-" : engine.videoResolution)")
+            Text("Transfer:   \(engine.hdrTransferMode.rawValue)")
+            Text("HW Decoder: \(engine.activeHardwareDecoder)")
+            Text(String(format: "Video FPS:  %.2f fps", engine.estimatedFPS))
+            Text(String(format: "Bitrate:    %.0f kbps", engine.videoBitrateKbps))
+            Text("Mode:       \(engine.mode == .menu ? "Menu (bd://menu)" : "Title (\(viewModel.activePlaylist?.mplsFileName ?? "file"))")")
+        }
+        .font(.system(.caption2, design: .monospaced))
+        .foregroundStyle(.white)
+        .padding(10)
+        .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var menuSubtitleWarningBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.yellow)
+            Text("菜单模式下加载外挂 ASS 字幕在切章节时可能出现时间轴偏移（mpv#18481）。")
+                .font(.caption)
+            Spacer()
+            if let fallbackTitle = viewModel.activePlaylist ?? viewModel.currentInspection?.titles.first {
+                Button("切回标题模式保障同步") {
+                    viewModel.playTitle(fallbackTitle, resumeFromBookmark: false)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var bdMenuRemotePad: some View {
+        VStack(spacing: 8) {
+            Text("蓝光菜单遥控器 (discnav)")
+                .font(.caption.bold())
+            VStack(spacing: 4) {
+                Button { engine.sendDiscNav(.up) } label: { Image(systemName: "chevron.up") }
+                    .buttonStyle(.bordered)
+                HStack(spacing: 6) {
+                    Button { engine.sendDiscNav(.left) } label: { Image(systemName: "chevron.left") }
+                        .buttonStyle(.bordered)
+                    Button("OK") { engine.sendDiscNav(.select) }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    Button { engine.sendDiscNav(.right) } label: { Image(systemName: "chevron.right") }
+                        .buttonStyle(.bordered)
+                }
+                Button { engine.sendDiscNav(.down) } label: { Image(systemName: "chevron.down") }
+                    .buttonStyle(.bordered)
+            }
+            HStack(spacing: 6) {
+                Button("主菜单") { engine.sendDiscNav(.menu) }
+                    .controlSize(.mini)
+                Button("弹出菜单") { engine.sendDiscNav(.popup) }
+                    .controlSize(.mini)
+            }
+        }
+        .padding(12)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+    }
+
     private var topHUD: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Button {
                 viewModel.stopPlayback()
             } label: {
@@ -102,7 +197,7 @@ struct PlayerView: View {
                     .font(.headline)
                     .lineLimit(1)
                 HStack(spacing: 8) {
-                    if let playlist = viewModel.activePlaylist {
+                    if let playlist = viewModel.activePlaylist, engine.mode == .title {
                         Text(playlist.mplsFileName)
                             .font(.system(.caption, design: .monospaced))
                     }
@@ -110,20 +205,59 @@ struct PlayerView: View {
                         Text(engine.videoResolution)
                             .font(.caption)
                     }
+                    if engine.hdrTransferMode.isHDR {
+                        Text(engine.hdrTransferMode.rawValue)
+                            .font(.caption.bold())
+                            .foregroundStyle(.purple)
+                    }
                     Text(engine.activeHardwareDecoder)
                         .font(.system(.caption, design: .monospaced))
-                    Text(engine.mode == .menu ? "Menu Mode" : "Title Mode")
-                        .font(.caption.bold())
                 }
                 .foregroundStyle(.secondary)
             }
 
             Spacer()
 
+            if viewModel.currentInspection?.mediaType == .bluRay || viewModel.currentInspection?.mediaType == .uhdBluRay {
+                if engine.mode == .menu {
+                    Button("遥控器") {
+                        showMenuRemote.toggle()
+                    }
+                    .buttonStyle(.bordered)
+                    if let fallbackTitle = viewModel.activePlaylist ?? viewModel.currentInspection?.titles.first {
+                        Button("切回标题模式") {
+                            viewModel.playTitle(fallbackTitle, resumeFromBookmark: false)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                } else {
+                    Button("菜单模式") {
+                        viewModel.playMenuMode()
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            Button {
+                engine.showStatsOverlay.toggle()
+            } label: {
+                Image(systemName: "info.circle")
+            }
+            .buttonStyle(.bordered)
+            .help("播放统计 OSD (I)")
+
+            Button {
+                engine.isAlwaysOnTop.toggle()
+            } label: {
+                Image(systemName: engine.isAlwaysOnTop ? "pin.fill" : "pin")
+            }
+            .buttonStyle(.bordered)
+            .help("窗口置顶")
+
             Button {
                 showTrackPopover.toggle()
             } label: {
-                Label("音轨 / 字幕 / 去隔行", systemImage: "captions.bubble")
+                Label("音轨 / 字幕", systemImage: "captions.bubble")
             }
             .buttonStyle(.bordered)
             .popover(isPresented: $showTrackPopover, arrowEdge: .bottom) {

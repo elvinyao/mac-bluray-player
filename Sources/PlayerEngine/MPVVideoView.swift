@@ -63,6 +63,50 @@ public final class MPVVideoContainerView: NSView {
         glLayer.setNeedsDisplay()
     }
 
+    public override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas {
+            removeTrackingArea(area)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+    }
+
+    public override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        guard let engine = attachedEngine, engine.mode == .menu else { return }
+        let pt = convertToMPVPixels(event.locationInWindow)
+        engine.handleMenuMouseMove(x: pt.x, y: pt.y)
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        super.mouseDown(with: event)
+        guard let engine = attachedEngine, engine.mode == .menu else { return }
+        let pt = convertToMPVPixels(event.locationInWindow)
+        engine.handleMenuMouseClick(x: pt.x, y: pt.y)
+    }
+
+    private func convertToMPVPixels(_ windowPoint: NSPoint) -> (x: Int, y: Int) {
+        let local = convert(windowPoint, from: nil)
+        let scale = window?.backingScaleFactor ?? glLayer.contentsScale
+        let px = Int((local.x * scale).rounded())
+        // AppKit origin is bottom-left; mpv coordinates are top-left.
+        let py = Int(((bounds.height - local.y) * scale).rounded())
+        return (max(0, px), max(0, py))
+    }
+
+    /// Commits Extended Dynamic Range headroom on a `CAMetalLayer` from the main thread
+    /// (prevents Apple XDR headroom from sticking at ~1.2x when toggled off-main-thread).
+    @MainActor
+    public static func commitExtendedDynamicRange(on layer: CAMetalLayer, enabled: Bool) {
+        layer.wantsExtendedDynamicRangeContent = enabled
+    }
+
     @MainActor
     public func attach(engine: MPVEngine) {
         guard let handle = engine.rawHandle else { return }

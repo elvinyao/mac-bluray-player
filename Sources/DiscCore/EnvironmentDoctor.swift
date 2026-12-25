@@ -419,9 +419,10 @@ public struct EnvironmentDoctor: Sendable {
             }
         }
 
-        // Append BD-J Java evaluation
+        // Append BD-J Java & JAR evaluation
         let javaItem = Self.evaluateBDJJavaVersion(javaMajor)
         items.append(javaItem)
+        items.append(BDJEnvironmentBridge().evaluateJarReadiness())
 
         // Phase 5 tool checks preview
         let fm = FileManager.default
