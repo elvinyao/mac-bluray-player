@@ -76,7 +76,7 @@ public final class OpticalDriveMonitor: ObservableObject {
     }
 
     /// Classifies a mounted directory or disc root into `.uhdBluRay`, `.bluRay`, `.dvdVideo`, or `.dataDisc`.
-    public static func classifyMedia(at rootURL: URL) -> MediaType {
+    public nonisolated static func classifyMedia(at rootURL: URL) -> MediaType {
         let fm = FileManager.default
         let bdmvURL = rootURL.appendingPathComponent("BDMV", isDirectory: true)
         let videoTSURL = rootURL.appendingPathComponent("VIDEO_TS", isDirectory: true)
@@ -109,7 +109,7 @@ public final class OpticalDriveMonitor: ObservableObject {
     }
 
     /// Returns true if a DiskArbitration media kind represents an optical disc/drive (BD, DVD, CD).
-    public static func isOpticalMediaKind(_ mediaKind: String?) -> Bool {
+    public nonisolated static func isOpticalMediaKind(_ mediaKind: String?) -> Bool {
         guard let kind = mediaKind else { return false }
         let opticalMarkers = [
             "IOBDMedia",

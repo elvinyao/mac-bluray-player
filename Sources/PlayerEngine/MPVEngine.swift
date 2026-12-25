@@ -66,7 +66,7 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
     /// Exposes the raw `mpv_handle` for `MPVOpenGLLayer` render context attachment.
     public private(set) var rawHandle: OpaquePointer?
 
-    private let eventQueue = DispatchQueue(label: "com.elvinyao.mac-bluray-player.mpv-events")
+    private nonisolated let eventQueue = DispatchQueue(label: "com.elvinyao.mac-bluray-player.mpv-events")
     private var wakeupContext: UnsafeMutableRawPointer?
 
     private enum ObservedProperty: UInt64 {
