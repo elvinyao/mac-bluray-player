@@ -35,17 +35,40 @@ struct PlayerView: View {
                 }
 
                 if let error = engine.lastError {
-                    VStack(spacing: 8) {
-                        Label("播放出错", systemImage: "exclamationmark.triangle.fill")
+                    let advice = DecryptionErrorAdvisor.advise(
+                        rawError: error,
+                        isUHD: viewModel.currentInspection?.mediaType == .uhdBluRay
+                    )
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label(advice?.title ?? "播放出错", systemImage: "exclamationmark.triangle.fill")
                             .font(.headline)
                             .foregroundStyle(.orange)
-                        Text(error)
-                            .font(.caption)
+                        Text(advice?.cause ?? error)
+                            .font(.subheadline)
                             .foregroundStyle(.white)
-                            .multilineTextAlignment(.center)
+                        if let steps = advice?.steps {
+                            ForEach(Array(steps.enumerated()), id: \.offset) { idx, step in
+                                Text("\(idx + 1). \(step)")
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.9))
+                            }
+                        }
+                        HStack {
+                            Text("原始错误：\(error)")
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.6))
+                            Spacer()
+                            Button("打开 Environment Doctor") {
+                                viewModel.stopPlayback()
+                                viewModel.selectedDestination = .doctor
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
                     }
+                    .frame(maxWidth: 520)
                     .padding(16)
-                    .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 12))
+                    .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 12))
                 }
 
                 VStack {

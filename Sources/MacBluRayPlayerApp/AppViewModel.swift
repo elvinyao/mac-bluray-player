@@ -29,6 +29,8 @@ public final class AppViewModel: ObservableObject {
     @Published public var alertMessage: String?
 
     @Published public var diagnostics: [DiagnosticItem] = []
+    @Published public var diagnosticReport: EnvironmentDiagnosticReport?
+    @Published public var isRunningDeepDiagnostics: Bool = false
     @Published public var mpvProbePassed: Bool = false
 
     public let driveMonitor = OpticalDriveMonitor()
@@ -80,8 +82,46 @@ public final class AppViewModel: ObservableObject {
     }
 
     public func refreshDiagnostics() {
-        diagnostics = EnvironmentDoctor().runBaselineChecks()
+        diagnostics = EnvironmentDoctor().runBaselineChecks(drives: driveMonitor.drives)
         mpvProbePassed = MPVRuntimeProbe.verifyHandleLifecycle()
+    }
+
+    public func runFullDiagnostics(includeMakeMKVProbe: Bool = true) {
+        guard !isRunningDeepDiagnostics else { return }
+        isRunningDeepDiagnostics = true
+        let currentDrives = driveMonitor.drives
+
+        Task {
+            let report = await EnvironmentDoctor().runFullDiagnostics(
+                drives: currentDrives,
+                runMakeMKVProbe: includeMakeMKVProbe
+            )
+            self.diagnosticReport = report
+            self.diagnostics = report.items
+            self.mpvProbePassed = MPVRuntimeProbe.verifyHandleLifecycle()
+            self.isRunningDeepDiagnostics = false
+        }
+    }
+
+    public func importKeyDBPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "选择自备的 KEYDB.cfg 文件（AACS 1.x）"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [
+            UTType(filenameExtension: "cfg") ?? .plainText,
+            .plainText
+        ]
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                let status = try KeyDBInspector.importKeyDB(from: url)
+                alertMessage = "已导入 KEYDB.cfg（含 \(status.discEntryCount) 条碟片密钥 / \(status.processingKeyCount) 条 PK）。"
+                runFullDiagnostics(includeMakeMKVProbe: false)
+            } catch {
+                alertMessage = "导入 KEYDB.cfg 失败：\(error.localizedDescription)"
+            }
+        }
     }
 
     // MARK: - Source Inspection

@@ -61,17 +61,36 @@ struct LibraryHomeView: View {
                 headerCard(inspection)
 
                 if let warning = inspection.warningMessage {
-                    HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text(warning)
-                            .font(.subheadline)
-                        Spacer()
-                        Button("检查环境") {
-                            viewModel.selectedDestination = .doctor
+                    let advice = DecryptionErrorAdvisor.advise(
+                        rawError: warning,
+                        isUHD: inspection.mediaType == .uhdBluRay
+                    )
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(advice?.title ?? warning)
+                                    .font(.subheadline.bold())
+                                if let cause = advice?.cause {
+                                    Text(cause)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                if let steps = advice?.steps {
+                                    ForEach(Array(steps.enumerated()), id: \.offset) { idx, step in
+                                        Text("\(idx + 1). \(step)")
+                                            .font(.caption)
+                                    }
+                                }
+                            }
+                            Spacer()
+                            Button("检查环境") {
+                                viewModel.selectedDestination = .doctor
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
                     }
                     .padding(12)
                     .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
