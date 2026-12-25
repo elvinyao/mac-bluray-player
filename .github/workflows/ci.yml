@@ -27,6 +27,23 @@ jobs:
           swift --version
           brew --version
 
+      - name: Cache Homebrew downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: brew-dl-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup-deps.sh') }}
+          restore-keys: |
+            brew-dl-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Cache SwiftPM build artifacts
+        uses: actions/cache@v4
+        with:
+          path: .build
+          key: spm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Package.swift', 'Sources/**/*.swift', 'Tests/**/*.swift') }}
+          restore-keys: |
+            spm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Package.swift') }}
+            spm-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install Homebrew native dependencies
         run: |
           chmod +x scripts/setup-deps.sh scripts/build-app.sh
