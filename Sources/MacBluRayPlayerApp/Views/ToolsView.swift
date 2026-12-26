@@ -4,12 +4,15 @@ import DiscTools
 import SwiftUI
 
 /// Phase 5 Ripping, VideoToolbox Transcoding & Two-Stage UDF 2.50/1.02 Disc Burning Workbench.
+/// Observes hoisted `RipJobManager` and `BurnJobManager` owned by `AppViewModel` so switching
+/// sidebar views never destroys running jobs or orphans child processes.
 struct ToolsView: View {
     @ObservedObject var viewModel: AppViewModel
-    @StateObject private var ripManager = RipJobManager()
-    @StateObject private var burnManager = BurnJobManager()
+    @ObservedObject var ripManager: RipJobManager
+    @ObservedObject var burnManager: BurnJobManager
 
     @State private var selectedTab: Int = 0
+    @State private var selectedDriveID: String = ""
 
     // Ripping state
     @State private var ripDiscIndex: Int = 0
@@ -26,13 +29,20 @@ struct ToolsView: View {
     @State private var eraseMode: DiscEraseMode = .quick
     @State private var showEraseConfirmation: Bool = false
 
+    private var resolvedTargetDrive: OpticalDrive? {
+        if let match = viewModel.driveMonitor.drives.first(where: { $0.id == selectedDriveID }) {
+            return match
+        }
+        return viewModel.driveMonitor.drives.first
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("翻录与刻录工作台 (Phase 5)")
                         .font(.title2.bold())
-                    Text("受 DriveSessionCoordinator 独占租约保护：自动停止播放并安全隔离光驱")
+                    Text("受 DriveSessionCoordinator 独占租约保护：先等待释放播放租约并安全卸载光驱")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -45,6 +55,21 @@ struct ToolsView: View {
                 .frame(width: 360)
             }
 
+            if !viewModel.driveMonitor.drives.isEmpty {
+                HStack(spacing: 10) {
+                    Text("目标物理光驱：")
+                        .font(.subheadline.bold())
+                    Picker("目标物理光驱", selection: $selectedDriveID) {
+                        ForEach(viewModel.driveMonitor.drives) { drive in
+                            Text("\(drive.displayTitle) (\(drive.bsdName))").tag(drive.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 320)
+                    Spacer()
+                }
+            }
+
             if selectedTab == 0 {
                 ripWorkbench
             } else {
@@ -52,22 +77,35 @@ struct ToolsView: View {
             }
         }
         .padding(20)
+        .onAppear {
+            if selectedDriveID.isEmpty, let first = viewModel.driveMonitor.drives.first {
+                selectedDriveID = first.id
+            }
+        }
         .alert("确认擦除可擦写光盘？", isPresented: $showEraseConfirmation) {
             Button("取消", role: .cancel) {}
             Button("永久擦除 (\(eraseMode.rawValue))", role: .destructive) {
-                let driveID = viewModel.driveMonitor.drives.first?.id
-                viewModel.stopPlayback()
+                let targetDrive = resolvedTargetDrive
                 Task {
+                    await viewModel.stopPlaybackAndReleaseLease()
                     await burnManager.runErase(
                         mode: eraseMode,
-                        driveID: driveID,
-                        coordinator: viewModel.sessionCoordinator
+                        driveID: targetDrive?.id,
+                        coordinator: viewModel.sessionCoordinator,
+                        driveSelector: targetDrive?.bsdName,
+                        beforeDeviceWrite: {
+                            if let bsd = targetDrive?.bsdName {
+                                try? await viewModel.driveMonitor.unmount(bsdName: bsd)
+                            }
+                        }
                     )
                 }
             }
         } message: {
-            let targetDrive = burnManager.mediaStatus?.driveName ?? viewModel.driveMonitor.drives.first?.displayTitle ?? "当前光驱"
-            Text("即将对「\(targetDrive)」中的光盘执行\(eraseMode.rawValue)，盘片上所有数据将被永久清除且不可恢复。")
+            let targetLabel = resolvedTargetDrive.map { "\($0.displayTitle) (\($0.bsdName))" }
+                ?? burnManager.mediaStatus?.driveName
+                ?? "当前光驱"
+            Text("即将对「\(targetLabel)」中的光盘执行\(eraseMode.rawValue)，盘片上所有数据将被永久清除且不可恢复。")
         }
     }
 
@@ -90,9 +128,9 @@ struct ToolsView: View {
                             Spacer()
                             Button("选择保存位置并开始备份…") {
                                 if let parent = pickDirectory(title: "选择整盘备份父目录") {
-                                    viewModel.stopPlayback()
-                                    let driveID = viewModel.driveMonitor.drives.first?.id
+                                    let driveID = resolvedTargetDrive?.id
                                     Task {
+                                        await viewModel.stopPlaybackAndReleaseLease()
                                         await ripManager.runDecryptedBackup(
                                             discIndex: ripDiscIndex,
                                             driveID: driveID,
@@ -208,7 +246,8 @@ struct ToolsView: View {
                         }
                         Spacer()
                         Button("读取介质状态") {
-                            Task { await burnManager.refreshMediaStatus() }
+                            let selector = resolvedTargetDrive?.bsdName
+                            Task { await burnManager.refreshMediaStatus(driveSelector: selector) }
                         }
                     }
                     .padding(8)
@@ -243,17 +282,23 @@ struct ToolsView: View {
                             }
                             Button("开始刻录") {
                                 guard let src = burnSourceURL else { return }
-                                viewModel.stopPlayback()
-                                let driveID = viewModel.driveMonitor.drives.first?.id
+                                let targetDrive = resolvedTargetDrive
                                 Task {
+                                    await viewModel.stopPlaybackAndReleaseLease()
                                     await burnManager.runBurn(
                                         sourceURL: src,
                                         sourceKind: burnSourceKind,
                                         volumeName: burnVolumeName,
                                         speed: nil,
                                         verify: burnVerify,
-                                        driveID: driveID,
-                                        coordinator: viewModel.sessionCoordinator
+                                        driveID: targetDrive?.id,
+                                        coordinator: viewModel.sessionCoordinator,
+                                        driveSelector: targetDrive?.bsdName,
+                                        beforeDeviceWrite: {
+                                            if let bsd = targetDrive?.bsdName {
+                                                try? await viewModel.driveMonitor.unmount(bsdName: bsd)
+                                            }
+                                        }
                                     )
                                 }
                             }

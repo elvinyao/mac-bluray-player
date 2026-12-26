@@ -59,6 +59,9 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
     @Published public private(set) var videoBitrateKbps: Double = 0
     @Published public private(set) var menuExternalSubtitleWarning: Bool = false
     @Published public private(set) var lastError: String?
+    /// Honestly reflects the active video output renderer (`vo=libmpv` OpenGL tone-maps HDR to SDR).
+    @Published public private(set) var activeVideoOutput: String = "libmpv (OpenGL · SDR tone-mapped)"
+    public let supportsNativeMetalEDR: Bool = false
 
     @Published public var showStatsOverlay: Bool = false
     @Published public var isAlwaysOnTop: Bool = false {
@@ -67,14 +70,14 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
         }
     }
 
-    /// Peak luminance (nits) for PGS/VobSub bitmap subtitles on HDR/XDR displays (`--image-subs-hdr-peak`).
+    /// Peak luminance (nits) for PGS/VobSub bitmap subtitles (`--image-subs-hdr-peak`; applies under `vo=gpu-next`).
     @Published public var imageSubsHDRPeak: Double = 120 {
         didSet {
             applySubtitleHDRPeaks()
         }
     }
 
-    /// Peak luminance (nits) for ASS/SRT text subtitles on HDR/XDR displays (`--sub-hdr-peak`).
+    /// Peak luminance (nits) for ASS/SRT text subtitles (`--sub-hdr-peak`; applies under `vo=gpu-next`).
     @Published public var subHDRPeak: Double = 140 {
         didSet {
             applySubtitleHDRPeaks()
@@ -91,11 +94,16 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
     public var bdjBridge: BDJEnvironmentBridge = BDJEnvironmentBridge()
     public var onBeforeShutdown: (() -> Void)?
 
+    /// Bookmark applied deterministically when `MPV_EVENT_FILE_LOADED` arrives.
+    public private(set) var pendingResumeBookmark: DiscBookmark?
+
     /// Exposes the raw `mpv_handle` for `MPVOpenGLLayer` render context attachment.
     public private(set) var rawHandle: OpaquePointer?
 
-    private nonisolated let eventQueue = DispatchQueue(label: "com.elvinyao.mac-bluray-player.mpv-events")
-    private var wakeupContext: UnsafeMutableRawPointer?
+    private nonisolated(unsafe) var cleanupHandle: OpaquePointer?
+    private nonisolated(unsafe) var wakeupBoxPointer: UnsafeMutableRawPointer?
+    private var lastMouseMoveTimestamp: TimeInterval = 0
+    private var lastMouseMovePoint: (Int, Int) = (-1, -1)
     private let sleepManager = SleepAssertionManager()
     private let nowPlaying = NowPlayingBridge()
 
@@ -126,8 +134,15 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
     public init() {}
 
     deinit {
-        if let ctx = wakeupContext {
-            Unmanaged<MPVEngine>.fromOpaque(ctx).release()
+        if let handle = cleanupHandle {
+            mpv_set_wakeup_callback(handle, nil, nil)
+            mpv_terminate_destroy(handle)
+            cleanupHandle = nil
+        }
+        if let boxPtr = wakeupBoxPointer {
+            let box = Unmanaged<EngineWakeupBox>.fromOpaque(boxPtr).takeRetainedValue()
+            box.invalidate()
+            wakeupBoxPointer = nil
         }
     }
 
@@ -149,7 +164,7 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
             throw MPVEngineError.handleCreationFailed
         }
 
-        // Core macOS embedded playback defaults (Phase 3 HDR screenshot + safe SDR colorspace default).
+        // Core macOS embedded playback defaults (`vo=libmpv` OpenGL CAOpenGLLayer).
         setOption(handle, "vo", "libmpv")
         setOption(handle, "hwdec", "videotoolbox")
         setOption(handle, "keep-open", "yes")
@@ -170,13 +185,15 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
         }
 
         self.rawHandle = handle
+        self.cleanupHandle = handle
         self.isReady = true
         nowPlaying.attach(to: self)
         registerPropertyObservers(handle)
 
-        let ctx = Unmanaged.passRetained(self).toOpaque()
-        self.wakeupContext = ctx
-        mpv_set_wakeup_callback(handle, mpvEngineWakeupCallback, ctx)
+        let box = EngineWakeupBox(engine: self)
+        let boxPtr = Unmanaged.passRetained(box).toOpaque()
+        self.wakeupBoxPointer = boxPtr
+        mpv_set_wakeup_callback(handle, mpvEngineWakeupCallback, boxPtr)
         applyDeinterlaceAndHardwareDecoder()
         applySubtitleHDRPeaks()
     }
@@ -186,6 +203,7 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
         sleepManager.update(preventSleep: false)
         nowPlaying.updateMetadata(title: "", elapsed: 0, duration: 0, rate: 0, isActive: false)
         WindowLevelController.setAlwaysOnTop(false)
+        pendingResumeBookmark = nil
 
         guard let handle = rawHandle else { return }
         mpv_set_wakeup_callback(handle, nil, nil)
@@ -193,14 +211,22 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
         onBeforeShutdown = nil
 
         rawHandle = nil
+        cleanupHandle = nil
         isReady = false
         isActive = false
         mpv_terminate_destroy(handle)
 
-        if let ctx = wakeupContext {
-            Unmanaged<MPVEngine>.fromOpaque(ctx).release()
-            wakeupContext = nil
+        // Safe to release only after mpv_terminate_destroy has stopped all mpv threads.
+        if let boxPtr = wakeupBoxPointer {
+            let box = Unmanaged<EngineWakeupBox>.fromOpaque(boxPtr).takeRetainedValue()
+            box.invalidate()
+            wakeupBoxPointer = nil
         }
+    }
+
+    /// Queues a bookmark to be applied deterministically once `MPV_EVENT_FILE_LOADED` fires.
+    public func setPendingResume(_ bookmark: DiscBookmark?) {
+        pendingResumeBookmark = bookmark
     }
 
     // MARK: - Media Loading
@@ -228,6 +254,7 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
         try initializeIfNeeded()
         guard let handle = rawHandle else { return }
 
+        pendingResumeBookmark = nil
         mode = .menu
         menuExternalSubtitleWarning = false
         lastError = nil
@@ -244,6 +271,7 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
         try initializeIfNeeded()
         guard let handle = rawHandle else { return }
 
+        pendingResumeBookmark = nil
         mode = .title
         menuExternalSubtitleWarning = false
         lastError = nil
@@ -274,20 +302,27 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
 
     public func sendDiscNav(_ action: DiscNavAction) {
         guard let handle = rawHandle else { return }
-        _ = try? sendCommand(handle, MPVPlaybackConfigBuilder.discNavCommand(for: action))
+        sendCommandAsync(handle, MPVPlaybackConfigBuilder.discNavCommand(for: action))
     }
 
     /// Forwards mouse coordinates inside the player view when interacting with HDMV/BD-J menus.
+    /// Throttled to ~60Hz and dispatched asynchronously so mouse motion never stalls `@MainActor`.
     public func handleMenuMouseMove(x: Int, y: Int) {
         guard mode == .menu, let handle = rawHandle else { return }
-        _ = try? sendCommand(handle, ["mouse", "\(x)", "\(y)"])
-        sendDiscNav(.mouseMove)
+        if lastMouseMovePoint == (x, y) { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastMouseMoveTimestamp >= 0.016 else { return }
+        lastMouseMoveTimestamp = now
+        lastMouseMovePoint = (x, y)
+
+        sendCommandAsync(handle, ["mouse", "\(x)", "\(y)"])
+        sendCommandAsync(handle, MPVPlaybackConfigBuilder.discNavCommand(for: .mouseMove))
     }
 
     public func handleMenuMouseClick(x: Int, y: Int) {
         guard mode == .menu, let handle = rawHandle else { return }
-        _ = try? sendCommand(handle, ["mouse", "\(x)", "\(y)"])
-        sendDiscNav(.mouse)
+        sendCommandAsync(handle, ["mouse", "\(x)", "\(y)"])
+        sendCommandAsync(handle, MPVPlaybackConfigBuilder.discNavCommand(for: .mouse))
     }
 
     // MARK: - Transport Controls
@@ -309,6 +344,7 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
     }
 
     public func stop() {
+        pendingResumeBookmark = nil
         guard let handle = rawHandle else { return }
         _ = try? sendCommand(handle, ["stop"])
         isActive = false
@@ -481,18 +517,10 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
         mpv_observe_property(handle, ObservedProperty.discMenuActive.rawValue, "disc-menu-active", MPV_FORMAT_FLAG)
     }
 
-    nonisolated fileprivate func scheduleEventDrain() {
-        eventQueue.async { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.drainEventsOnMainActor()
-            }
-        }
-    }
-
     private var cachedVideoWidth: Int64 = 0
     private var cachedVideoHeight: Int64 = 0
 
-    private func drainEventsOnMainActor() {
+    fileprivate func drainEventsOnMainActor() {
         guard let handle = rawHandle else { return }
         while true {
             guard let eventPtr = mpv_wait_event(handle, 0) else { break }
@@ -506,9 +534,11 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
                 isLoading = false
                 refreshTrackList(handle)
                 refreshChapterList(handle)
+                applyPendingResumeIfNeeded()
                 syncSystemIntegrations()
             case MPV_EVENT_END_FILE:
                 isLoading = false
+                pendingResumeBookmark = nil
                 if let endPtr = event.data?.assumingMemoryBound(to: mpv_event_end_file.self) {
                     if endPtr.pointee.reason == MPV_END_FILE_REASON_ERROR {
                         let errCode = endPtr.pointee.error
@@ -527,6 +557,23 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
             default:
                 break
             }
+        }
+    }
+
+    private func applyPendingResumeIfNeeded() {
+        guard let bookmark = pendingResumeBookmark else { return }
+        pendingResumeBookmark = nil
+        if bookmark.positionSeconds > 0 {
+            seek(to: bookmark.positionSeconds)
+        }
+        if let aid = bookmark.audioTrackID {
+            selectAudioTrack(aid)
+        }
+        if let sid = bookmark.subtitleTrackID {
+            selectSubtitleTrack(sid)
+        }
+        if bookmark.subtitleDelaySeconds != 0 {
+            setSubtitleDelay(bookmark.subtitleDelaySeconds)
         }
     }
 
@@ -730,12 +777,70 @@ public final class MPVEngine: ObservableObject, PlaybackEngine {
             throw MPVEngineError.commandFailed(command: args.first ?? "", code: status)
         }
     }
+
+    private func sendCommandAsync(_ handle: OpaquePointer, _ args: [String]) {
+        var cStrings: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
+        cStrings.append(nil)
+        defer {
+            for ptr in cStrings where ptr != nil {
+                free(ptr)
+            }
+        }
+        _ = cStrings.withUnsafeMutableBufferPointer { buffer in
+            var constPtrs: [UnsafePointer<CChar>?] = buffer.map { UnsafePointer($0) }
+            return constPtrs.withUnsafeMutableBufferPointer { constBuf in
+                mpv_command_async(handle, 0, constBuf.baseAddress)
+            }
+        }
+    }
+}
+
+/// Weak-referencing, coalescing wakeup bridge so `libmpv`'s wakeup callback never creates
+/// a retain cycle on `MPVEngine` and collapses bursty 60fps events into a single MainActor drain.
+private final class EngineWakeupBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var engine: MPVEngine?
+    private var isDrainScheduled = false
+
+    init(engine: MPVEngine) {
+        self.engine = engine
+    }
+
+    func invalidate() {
+        lock.lock()
+        engine = nil
+        isDrainScheduled = false
+        lock.unlock()
+    }
+
+    func signalWakeup() {
+        lock.lock()
+        guard engine != nil, !isDrainScheduled else {
+            lock.unlock()
+            return
+        }
+        isDrainScheduled = true
+        lock.unlock()
+
+        Task { @MainActor [self] in
+            self.runDrain()
+        }
+    }
+
+    @MainActor
+    private func runDrain() {
+        lock.lock()
+        isDrainScheduled = false
+        let target = engine
+        lock.unlock()
+        target?.drainEventsOnMainActor()
+    }
 }
 
 private func mpvEngineWakeupCallback(_ context: UnsafeMutableRawPointer?) {
     guard let context else { return }
-    let engine = Unmanaged<MPVEngine>.fromOpaque(context).takeUnretainedValue()
-    engine.scheduleEventDrain()
+    let box = Unmanaged<EngineWakeupBox>.fromOpaque(context).takeUnretainedValue()
+    box.signalWakeup()
 }
 
 private struct MPVRawTrack: Decodable {

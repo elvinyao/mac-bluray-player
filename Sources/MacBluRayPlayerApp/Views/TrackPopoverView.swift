@@ -95,10 +95,10 @@ struct TrackPopoverView: View {
 
                 Divider()
 
-                // Phase 3: Apple XDR HDR Subtitle Peak Luminance
+                // HDR Subtitle Peak Luminance (applies under vo=gpu-next; vo=libmpv OpenGL tone-maps to SDR)
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Label("HDR 字幕亮度 (XDR)", systemImage: "sun.max")
+                        Label("HDR 字幕峰值设置", systemImage: "sun.max")
                             .font(.headline)
                         Spacer()
                         Text(engine.hdrTransferMode.rawValue)
@@ -124,6 +124,12 @@ struct TrackPopoverView: View {
                         Text("\(Int(engine.subHDRPeak)) nit")
                             .font(.system(.caption, design: .monospaced))
                             .frame(width: 52, alignment: .trailing)
+                    }
+
+                    if !engine.supportsNativeMetalEDR {
+                        Text("说明：当前使用 vo=libmpv OpenGL 渲染，HDR 画面自动色调映射为 SDR；原生 XDR EDR 亮度需后续接入 vo=gpu-next Metal 宿主后生效。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
                 }
 

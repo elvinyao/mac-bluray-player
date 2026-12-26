@@ -56,12 +56,15 @@ public struct DecryptionBridge: Sendable, Equatable {
     }
 
     /// Applies `LIBAACS_PATH` and `LIBBDPLUS_PATH` to the current process environment.
+    /// Restricted to `@MainActor` because POSIX `setenv`/`unsetenv` is not thread-safe.
+    @MainActor
     public func applyToProcess() {
         let env = resolvedEnvironment()
         Self.setOrUnset(key: "LIBAACS_PATH", value: env.libaacsPath)
         Self.setOrUnset(key: "LIBBDPLUS_PATH", value: env.libbdplusPath)
     }
 
+    @MainActor
     private static func setOrUnset(key: String, value: String?) {
         #if canImport(Darwin)
         if let value, !value.isEmpty {

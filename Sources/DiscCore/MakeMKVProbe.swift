@@ -158,10 +158,16 @@ public enum MakeMKVRobotParser {
             }
         }
 
+        // `makemkvcon -r info list` emits LibreDrive MSG lines without a drive index tag.
+        // Only apply unscoped global LibreDrive metadata when a single optical drive is reported;
+        // with multiple drives, avoid smearing one drive's status onto unrelated drives.
+        let applyGlobalLibreDrive = (parsedDrives.count == 1)
+
         let drives = parsedDrives.map { entry -> MakeMKVDriveReport in
             let strictRPC2 = OpticalHardwareInspector.isStrictRPC2Mechanism(model: entry.name)
+            let scopedReported = applyGlobalLibreDrive ? detectedLibreDrive : .unknown
             let effectiveLibreDrive = inferLibreDriveStatus(
-                reported: detectedLibreDrive,
+                reported: scopedReported,
                 driveName: entry.name
             )
             let guidance = uhdCompatibilityGuidance(
@@ -175,9 +181,9 @@ public enum MakeMKVRobotParser {
                 discName: entry.disc,
                 devicePath: entry.device,
                 libreDriveStatus: effectiveLibreDrive,
-                drivePlatform: detectedPlatform,
-                firmwareInfo: detectedFirmware,
-                highestAACSVersion: highestAACS,
+                drivePlatform: applyGlobalLibreDrive ? detectedPlatform : nil,
+                firmwareInfo: applyGlobalLibreDrive ? detectedFirmware : nil,
+                highestAACSVersion: applyGlobalLibreDrive ? highestAACS : nil,
                 isStrictRPC2Mechanism: strictRPC2,
                 uhdGuidance: guidance
             )
@@ -290,7 +296,8 @@ public enum MakeMKVRobotParser {
     }
 }
 
-/// Runs `/Applications/MakeMKV.app/Contents/MacOS/makemkvcon -r info list` with a strict watchdog timeout.
+/// Runs `/Applications/MakeMKV.app/Contents/MacOS/makemkvcon -r info list` with a strict watchdog timeout
+/// and concurrent pipe draining (prevents 64 KB pipe buffer deadlocks).
 public enum MakeMKVProbeRunner {
     public static let defaultExecutable = "/Applications/MakeMKV.app/Contents/MacOS/makemkvcon"
 
@@ -305,39 +312,17 @@ public enum MakeMKVProbeRunner {
             )
         }
 
-        return await Task.detached(priority: .utility) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executablePath)
-            process.arguments = ["-r", "--progress=-same", "info", "list"]
-
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-
-            let semaphore = DispatchSemaphore(value: 0)
-            process.terminationHandler = { _ in
-                semaphore.signal()
-            }
-
-            do {
-                try process.run()
-            } catch {
-                return MakeMKVProbeReport(
-                    isInstalled: true,
-                    errorSummary: "无法启动 makemkvcon：\(error.localizedDescription)"
-                )
-            }
-
-            let waitResult = semaphore.wait(timeout: .now() + timeoutSeconds)
-            let didTimeout = (waitResult == .timedOut)
-            if didTimeout && process.isRunning {
-                process.terminate()
-                _ = semaphore.wait(timeout: .now() + 2.0)
-            }
-
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let output = String(data: data, encoding: .utf8) ?? ""
-            return MakeMKVRobotParser.parse(output: output, timedOut: didTimeout)
-        }.value
+        let result = await ProcessRunner.runCapture(
+            executable: executablePath,
+            arguments: ["-r", "--progress=-same", "info", "list"],
+            timeoutSeconds: timeoutSeconds
+        )
+        if let launchError = result.launchError {
+            return MakeMKVProbeReport(
+                isInstalled: true,
+                errorSummary: "无法启动 makemkvcon：\(launchError)"
+            )
+        }
+        return MakeMKVRobotParser.parse(output: result.outputString, timedOut: result.timedOut)
     }
 }
