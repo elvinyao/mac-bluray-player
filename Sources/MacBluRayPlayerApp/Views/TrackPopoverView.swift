@@ -95,15 +95,21 @@ struct TrackPopoverView: View {
 
                 Divider()
 
-                // HDR Subtitle Peak Luminance (applies under vo=gpu-next; vo=libmpv OpenGL tone-maps to SDR)
+                // HDR Subtitle Peak Luminance (applies under vo=gpu-next; disabled under SDR vo=libmpv OpenGL)
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Label("HDR 字幕峰值设置", systemImage: "sun.max")
                             .font(.headline)
                         Spacer()
-                        Text(engine.hdrTransferMode.rawValue)
-                            .font(.caption2.bold())
-                            .foregroundStyle(engine.hdrTransferMode.isHDR ? .purple : .secondary)
+                        if engine.supportsNativeMetalEDR {
+                            Text(engine.hdrTransferMode.rawValue)
+                                .font(.caption2.bold())
+                                .foregroundStyle(engine.hdrTransferMode.isHDR ? .purple : .secondary)
+                        } else {
+                            Text("SDR 渲染器已禁用")
+                                .font(.caption2.bold())
+                                .foregroundStyle(.secondary)
+                        }
                     }
 
                     HStack {
@@ -115,6 +121,8 @@ struct TrackPopoverView: View {
                             .font(.system(.caption, design: .monospaced))
                             .frame(width: 52, alignment: .trailing)
                     }
+                    .disabled(!engine.supportsNativeMetalEDR)
+                    .opacity(engine.supportsNativeMetalEDR ? 1.0 : 0.5)
 
                     HStack {
                         Text("ASS/SRT 字幕:")
@@ -125,9 +133,11 @@ struct TrackPopoverView: View {
                             .font(.system(.caption, design: .monospaced))
                             .frame(width: 52, alignment: .trailing)
                     }
+                    .disabled(!engine.supportsNativeMetalEDR)
+                    .opacity(engine.supportsNativeMetalEDR ? 1.0 : 0.5)
 
                     if !engine.supportsNativeMetalEDR {
-                        Text("说明：当前使用 vo=libmpv OpenGL 渲染，HDR 画面自动色调映射为 SDR；原生 XDR EDR 亮度需后续接入 vo=gpu-next Metal 宿主后生效。")
+                        Text("说明：当前使用 vo=libmpv OpenGL 渲染，HDR 画面自动色调映射为 SDR，以上滑块在原生 vo=gpu-next Metal EDR 渲染器启用后方可生效。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }

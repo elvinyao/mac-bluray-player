@@ -45,7 +45,7 @@ let nativeFinalLinkerSettings: [LinkerSetting] = [
 let package = Package(
     name: "MacBluRayPlayer",
     platforms: [
-        .macOS(.v14)
+        .macOS("15.0")
     ],
     products: [
         .library(name: "DiscCore", targets: ["DiscCore"]),
@@ -108,7 +108,8 @@ let package = Package(
                 "DiscTools"
             ],
             exclude: [
-                "Resources/Info.plist"
+                "Resources/Info.plist",
+                "Resources/MacBluRayPlayer.entitlements"
             ],
             swiftSettings: nativeSwiftSettings,
             linkerSettings: nativeFinalLinkerSettings

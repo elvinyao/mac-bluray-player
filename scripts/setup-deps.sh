@@ -36,7 +36,7 @@ echo "==> Installing core packages: ${CORE_PACKAGES[*]}"
 HOMEBREW_NO_AUTO_UPDATE=1 brew install "${CORE_PACKAGES[@]}"
 
 if [[ "${CI_MODE}" == "false" ]]; then
-  echo "==> Installing Phase 5 ripping/transcoding packages: ${EXTRA_PACKAGES[*]}"
+  echo "==> Installing optional ripping/transcoding packages: ${EXTRA_PACKAGES[*]}"
   HOMEBREW_NO_AUTO_UPDATE=1 brew install "${EXTRA_PACKAGES[@]}"
 fi
 
@@ -51,5 +51,5 @@ Setup complete!
 - CLI build:  ./scripts/build-app.sh --debug
 - Swift test: PKG_CONFIG_PATH="${BREW_PREFIX}/lib/pkgconfig" swift test
 - Note: Stock Homebrew mpv does not compile libdvdnav or BD-J .jar files;
-  custom libmpv/libbluray builds will be added in Phase 1/3 via scripts/build-deps.sh.
+  use ./scripts/build-deps.sh (with optional --with-bdj) to build custom libmpv/libbluray into build/deps.
 EOF

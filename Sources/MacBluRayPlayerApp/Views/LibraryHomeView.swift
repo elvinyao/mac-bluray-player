@@ -197,24 +197,8 @@ struct LibraryHomeView: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
     }
 
-    @ViewBuilder
     private func coverThumbnailView(_ url: URL?) -> some View {
-        if let url, let image = NSImage(contentsOf: url) {
-            Image(nsImage: image)
-                .resizable()
-                .aspectRatio(contentMode: .fill)
-                .frame(width: 144, height: 96)
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-        } else {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(.blue.opacity(0.14))
-                Image(systemName: "opticaldisc.fill")
-                    .font(.system(size: 36))
-                    .foregroundStyle(.blue)
-            }
-            .frame(width: 144, height: 96)
-        }
+        DiscCoverThumbnailView(url: url)
     }
 
     @ViewBuilder
@@ -308,3 +292,39 @@ struct LibraryHomeView: View {
         return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s)
     }
 }
+
+private struct DiscCoverThumbnailView: View {
+    let url: URL?
+    @State private var loadedImage: NSImage?
+
+    var body: some View {
+        Group {
+            if let loadedImage {
+                Image(nsImage: loadedImage)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 144, height: 96)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(.blue.opacity(0.14))
+                    Image(systemName: "opticaldisc.fill")
+                        .font(.system(size: 36))
+                        .foregroundStyle(.blue)
+                }
+                .frame(width: 144, height: 96)
+            }
+        }
+        .task(id: url) {
+            loadedImage = nil
+            guard let url else { return }
+            let data: Data? = await Task.detached(priority: .utility) {
+                try? Data(contentsOf: url, options: [.mappedIfSafe])
+            }.value
+            guard !Task.isCancelled, let data else { return }
+            loadedImage = NSImage(data: data)
+        }
+    }
+}
+

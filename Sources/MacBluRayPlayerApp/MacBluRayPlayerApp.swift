@@ -17,7 +17,7 @@ struct MacBluRayPlayerApp: App {
     @StateObject private var viewModel = AppViewModel()
 
     var body: some Scene {
-        WindowGroup("MacBluRayPlayer") {
+        Window("MacBluRayPlayer", id: "main") {
             MainContentView(viewModel: viewModel)
                 .frame(minWidth: 960, minHeight: 600)
                 .onAppear {
@@ -63,13 +63,13 @@ struct MacBluRayPlayerApp: App {
                     viewModel.engine.seekRelative(-10)
                 }
                 .keyboardShortcut(.leftArrow, modifiers: [])
-                .disabled(!viewModel.isShowingPlayer)
+                .disabled(!viewModel.isShowingPlayer || viewModel.engine.isDiscMenuActive)
 
                 Button("快进 10 秒") {
                     viewModel.engine.seekRelative(10)
                 }
                 .keyboardShortcut(.rightArrow, modifiers: [])
-                .disabled(!viewModel.isShowingPlayer)
+                .disabled(!viewModel.isShowingPlayer || viewModel.engine.isDiscMenuActive)
 
                 Divider()
 
@@ -183,5 +183,12 @@ private struct MainContentView: View {
         }
         .listStyle(.sidebar)
         .navigationSplitViewColumnWidth(min: 220, ideal: 250)
+        .onChange(of: viewModel.selectedDestination) { _, newDestination in
+            if case let .drive(driveID) = newDestination,
+               let drive = viewModel.driveMonitor.drives.first(where: { $0.id == driveID }),
+               viewModel.shouldInspectSelectedDrive(drive) {
+                viewModel.inspectDrive(drive)
+            }
+        }
     }
 }

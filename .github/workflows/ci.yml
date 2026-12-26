@@ -7,6 +7,9 @@ on:
       - main
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
@@ -39,9 +42,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .build
-          key: spm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Package.swift', 'Sources/**/*.swift', 'Tests/**/*.swift') }}
+          key: spm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Package.swift', 'Sources/**/*.swift', 'Sources/CLibMPV/*', 'Sources/CLibBluray/*', 'Tests/**/*.swift', 'scripts/setup-deps.sh') }}
           restore-keys: |
-            spm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Package.swift') }}
+            spm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Package.swift', 'Sources/CLibMPV/*', 'Sources/CLibBluray/*', 'scripts/setup-deps.sh') }}
             spm-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Install Homebrew native dependencies
@@ -64,3 +67,6 @@ jobs:
           ./scripts/build-app.sh --debug
           test -f build/MacBluRayPlayer.app/Contents/Info.plist
           test -x build/MacBluRayPlayer.app/Contents/MacOS/MacBluRayPlayer
+          test -f build/MacBluRayPlayer.app/Contents/Frameworks/libdvdcss.2.dylib
+          codesign -d --entitlements :- build/MacBluRayPlayer.app | grep -q "com.apple.security.cs.disable-library-validation"
+          codesign -d --entitlements :- build/MacBluRayPlayer.app | grep -q "com.apple.security.cs.allow-jit"

@@ -28,8 +28,6 @@ struct DoctorView: View {
         .onAppear {
             if viewModel.diagnosticReport == nil {
                 viewModel.runFullDiagnostics(includeMakeMKVProbe: true)
-            } else {
-                viewModel.refreshDiagnostics()
             }
         }
     }
