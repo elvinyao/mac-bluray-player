@@ -100,13 +100,6 @@ public final class MPVVideoContainerView: NSView {
         return (max(0, px), max(0, py))
     }
 
-    /// Commits Extended Dynamic Range headroom on a `CAMetalLayer` from the main thread
-    /// (prevents Apple XDR headroom from sticking at ~1.2x when toggled off-main-thread).
-    @MainActor
-    public static func commitExtendedDynamicRange(on layer: CAMetalLayer, enabled: Bool) {
-        layer.wantsExtendedDynamicRangeContent = enabled
-    }
-
     @MainActor
     public func attach(engine: MPVEngine) {
         guard let handle = engine.rawHandle else { return }
@@ -147,11 +140,56 @@ public final class MPVVideoContainerView: NSView {
     }
 }
 
+/// Thread-safe, weak-referencing callback box so `mpv_render_context` wakeups on mpv's
+/// background thread never dereference a deallocated `MPVOpenGLLayer` and coalesce rapid frames.
+private final class RenderUpdateBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var layer: MPVOpenGLLayer?
+    private var displayScheduled = false
+
+    init(layer: MPVOpenGLLayer) {
+        self.layer = layer
+    }
+
+    func invalidate() {
+        lock.lock()
+        layer = nil
+        displayScheduled = false
+        lock.unlock()
+    }
+
+    func requestDisplay() {
+        lock.lock()
+        guard layer != nil, !displayScheduled else {
+            lock.unlock()
+            return
+        }
+        displayScheduled = true
+        lock.unlock()
+
+        DispatchQueue.main.async { [self] in
+            self.performDisplay()
+        }
+    }
+
+    private func performDisplay() {
+        lock.lock()
+        displayScheduled = false
+        let target = layer
+        lock.unlock()
+        target?.setNeedsDisplay()
+    }
+}
+
 /// CoreAnimation OpenGL layer driving `mpv_render_context` (`vo=libmpv`).
+/// Lock ordering invariant: ALWAYS acquire `CGLLockContext` BEFORE `renderLock`
+/// (matching CoreAnimation's `draw(inCGLContext:)` entry order) to prevent AB-BA deadlocks
+/// while guaranteeing `mpv_render_context_free` never races with `mpv_render_context_render`.
 private final class MPVOpenGLLayer: CAOpenGLLayer {
     private var mpvHandle: OpaquePointer?
     private var renderContext: OpaquePointer?
     private var activeCGLContext: CGLContextObj?
+    private var updateBoxPointer: UnsafeMutableRawPointer?
     private let renderLock = NSLock()
 
     override init() {
@@ -167,6 +205,10 @@ private final class MPVOpenGLLayer: CAOpenGLLayer {
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
+    }
+
+    deinit {
+        detach()
     }
 
     func isAttached(to handle: OpaquePointer) -> Bool {
@@ -194,24 +236,41 @@ private final class MPVOpenGLLayer: CAOpenGLLayer {
         }
     }
 
-    func detach() {
+    func detach(releasingCGLContext explicitCGL: CGLContextObj? = nil) {
+        renderLock.lock()
+        let cglCtx = explicitCGL ?? activeCGLContext
+        renderLock.unlock()
+
+        if let cglCtx {
+            CGLLockContext(cglCtx)
+            CGLSetCurrentContext(cglCtx)
+        }
+        defer {
+            if let cglCtx {
+                CGLUnlockContext(cglCtx)
+            }
+        }
+
         renderLock.lock()
         let ctxToFree = renderContext
-        let cglCtx = activeCGLContext
+        let boxPtr = updateBoxPointer
         renderContext = nil
         mpvHandle = nil
-        renderLock.unlock()
+        updateBoxPointer = nil
+        if let explicitCGL, activeCGLContext == explicitCGL {
+            activeCGLContext = nil
+        }
 
         if let ctxToFree {
             mpv_render_context_set_update_callback(ctxToFree, nil, nil)
-            if let cglCtx {
-                CGLLockContext(cglCtx)
-                CGLSetCurrentContext(cglCtx)
-                mpv_render_context_free(ctxToFree)
-                CGLUnlockContext(cglCtx)
-            } else {
-                mpv_render_context_free(ctxToFree)
-            }
+            mpv_render_context_free(ctxToFree)
+        }
+        renderLock.unlock()
+
+        // Safe to release only after mpv_render_context_free has joined all callback invocations.
+        if let boxPtr {
+            let box = Unmanaged<RenderUpdateBox>.fromOpaque(boxPtr).takeRetainedValue()
+            box.invalidate()
         }
     }
 
@@ -247,12 +306,7 @@ private final class MPVOpenGLLayer: CAOpenGLLayer {
     }
 
     override func releaseCGLContext(_ ctx: CGLContextObj) {
-        detach()
-        renderLock.lock()
-        if activeCGLContext == ctx {
-            activeCGLContext = nil
-        }
-        renderLock.unlock()
+        detach(releasingCGLContext: ctx)
         super.releaseCGLContext(ctx)
     }
 
@@ -264,25 +318,25 @@ private final class MPVOpenGLLayer: CAOpenGLLayer {
     ) {
         CGLSetCurrentContext(ctx)
 
+        // Hold renderLock across create + update + render + report_swap so detach() cannot
+        // free renderContext concurrently. CoreAnimation already holds CGLLockContext(ctx).
         renderLock.lock()
-        activeCGLContext = ctx
-        let handle = mpvHandle
-        var rCtx = renderContext
-        renderLock.unlock()
+        defer { renderLock.unlock() }
 
-        if rCtx == nil, let handle {
-            rCtx = createRenderContext(mpvHandle: handle)
-            renderLock.lock()
-            renderContext = rCtx
-            renderLock.unlock()
+        activeCGLContext = ctx
+        if renderContext == nil, let handle = mpvHandle {
+            renderContext = createRenderContextLocked(mpvHandle: handle)
         }
 
-        guard let rCtx else {
+        guard let rCtx = renderContext else {
             glClearColor(0, 0, 0, 1)
             glClear(GLbitfield(GL_COLOR_BUFFER_BIT))
             CGLFlushDrawable(ctx)
             return
         }
+
+        // Satisfy MPV_RENDER_PARAM_ADVANCED_CONTROL contract before rendering each frame.
+        _ = mpv_render_context_update(rCtx)
 
         var fbo: GLint = 0
         glGetIntegerv(GLenum(GL_DRAW_FRAMEBUFFER_BINDING), &fbo)
@@ -314,7 +368,8 @@ private final class MPVOpenGLLayer: CAOpenGLLayer {
         mpv_render_context_report_swap(rCtx)
     }
 
-    private func createRenderContext(mpvHandle: OpaquePointer) -> OpaquePointer? {
+    /// Must be called with `renderLock` and `CGLLockContext` held.
+    private func createRenderContextLocked(mpvHandle: OpaquePointer) -> OpaquePointer? {
         var apiType = Array(MPV_RENDER_API_TYPE_OPENGL.utf8CString)
         var glInitParams = mpv_opengl_init_params(
             get_proc_address: mpvGetOpenGLProcAddress,
@@ -341,8 +396,10 @@ private final class MPVOpenGLLayer: CAOpenGLLayer {
             return nil
         }
 
-        let layerPtr = Unmanaged.passUnretained(self).toOpaque()
-        mpv_render_context_set_update_callback(ctx, mpvRenderUpdateCallback, layerPtr)
+        let box = RenderUpdateBox(layer: self)
+        let boxPtr = Unmanaged.passRetained(box).toOpaque()
+        updateBoxPointer = boxPtr
+        mpv_render_context_set_update_callback(ctx, mpvRenderUpdateCallback, boxPtr)
         return ctx
     }
 }
@@ -358,8 +415,6 @@ private func mpvGetOpenGLProcAddress(_ ctx: UnsafeMutableRawPointer?, _ name: Un
 
 private func mpvRenderUpdateCallback(_ context: UnsafeMutableRawPointer?) {
     guard let context else { return }
-    let layer = Unmanaged<MPVOpenGLLayer>.fromOpaque(context).takeUnretainedValue()
-    DispatchQueue.main.async {
-        layer.setNeedsDisplay()
-    }
+    let box = Unmanaged<RenderUpdateBox>.fromOpaque(context).takeUnretainedValue()
+    box.requestDisplay()
 }

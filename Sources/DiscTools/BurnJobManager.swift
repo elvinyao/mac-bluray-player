@@ -45,20 +45,29 @@ public struct DRUtilMediaStatus: Sendable, Codable, Equatable {
     }
 }
 
-/// Pure `drutil` command argument builder.
+/// Pure `drutil` command argument builder with optional explicit `-drive` targeting.
 public enum DRUtilCommandBuilder {
     public static let defaultExecutable = "/usr/bin/drutil"
 
-    public static func statusXMLArguments() -> [String] {
-        ["status", "-xml"]
+    public static func statusXMLArguments(driveSelector: String? = nil) -> [String] {
+        var args = ["status"]
+        if let driveSelector, !driveSelector.isEmpty {
+            args += ["-drive", driveSelector]
+        }
+        args.append("-xml")
+        return args
     }
 
     public static func burnArguments(
         imagePath: String,
         speed: Int? = nil,
-        verify: Bool = true
+        verify: Bool = true,
+        driveSelector: String? = nil
     ) -> [String] {
         var args = ["burn"]
+        if let driveSelector, !driveSelector.isEmpty {
+            args += ["-drive", driveSelector]
+        }
         if verify {
             args.append("-verify")
         } else {
@@ -71,8 +80,16 @@ public enum DRUtilCommandBuilder {
         return args
     }
 
-    public static func eraseArguments(mode: DiscEraseMode) -> [String] {
-        ["erase", mode.drutilFlag]
+    public static func eraseArguments(
+        mode: DiscEraseMode,
+        driveSelector: String? = nil
+    ) -> [String] {
+        var args = ["erase"]
+        if let driveSelector, !driveSelector.isEmpty {
+            args += ["-drive", driveSelector]
+        }
+        args.append(mode.drutilFlag)
+        return args
     }
 }
 
@@ -120,22 +137,23 @@ public final class BurnJobManager: ObservableObject {
     @Published public private(set) var mediaStatus: DRUtilMediaStatus?
     @Published public private(set) var lastError: String?
 
-    private var activeProcess: Process?
+    private var activeCancellation: ProcessCancellationHandle?
 
     public init() {}
 
     public func cancelCurrentJob() {
-        if let proc = activeProcess, proc.isRunning {
-            proc.terminate()
+        if let handle = activeCancellation {
+            handle.cancel()
             appendLog("已发送终止信号。")
         }
     }
 
     /// Queries writable blank/erasable media status via `drutil status -xml`.
-    public func refreshMediaStatus() async {
-        let result = await runCaptureProcess(
+    public func refreshMediaStatus(driveSelector: String? = nil) async {
+        let result = await ProcessRunner.runCapture(
             executable: DRUtilCommandBuilder.defaultExecutable,
-            arguments: DRUtilCommandBuilder.statusXMLArguments()
+            arguments: DRUtilCommandBuilder.statusXMLArguments(driveSelector: driveSelector),
+            timeoutSeconds: 10.0
         )
         if result.exitCode == 0, let parsed = DRUtilXMLParser.parseStatus(plistData: result.outputData) {
             mediaStatus = parsed
@@ -143,6 +161,7 @@ public final class BurnJobManager: ObservableObject {
     }
 
     /// Executes the verified two-stage Master -> Burn workflow.
+    /// Awaits `DriveSessionCoordinator.release` deterministically BEFORE clearing `isRunning`.
     public func runBurn(
         sourceURL: URL,
         sourceKind: BurnSourceKind,
@@ -150,7 +169,10 @@ public final class BurnJobManager: ObservableObject {
         speed: Int?,
         verify: Bool,
         driveID: String?,
-        coordinator: DriveSessionCoordinator
+        coordinator: DriveSessionCoordinator,
+        driveSelector: String? = nil,
+        stagingBaseDirectory: URL? = nil,
+        beforeDeviceWrite: (@MainActor () async -> Void)? = nil
     ) async {
         guard !isRunning else { return }
         lastError = nil
@@ -167,18 +189,35 @@ public final class BurnJobManager: ObservableObject {
         }
 
         isRunning = true
-        defer {
-            isRunning = false
-            let leaseToRelease = lease
-            Task {
-                if let leaseToRelease {
-                    await coordinator.release(leaseToRelease)
-                }
-            }
-        }
+        await executeBurnWorkflow(
+            sourceURL: sourceURL,
+            sourceKind: sourceKind,
+            volumeName: volumeName,
+            speed: speed,
+            verify: verify,
+            driveSelector: driveSelector,
+            stagingBaseDirectory: stagingBaseDirectory,
+            beforeDeviceWrite: beforeDeviceWrite
+        )
 
-        let tempWorkDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("mac-bluray-burn-\(UUID().uuidString)", isDirectory: true)
+        if let lease {
+            await coordinator.release(lease)
+        }
+        isRunning = false
+    }
+
+    private func executeBurnWorkflow(
+        sourceURL: URL,
+        sourceKind: BurnSourceKind,
+        volumeName: String,
+        speed: Int?,
+        verify: Bool,
+        driveSelector: String?,
+        stagingBaseDirectory: URL?,
+        beforeDeviceWrite: (@MainActor () async -> Void)?
+    ) async {
+        let baseTemp = stagingBaseDirectory ?? FileManager.default.temporaryDirectory
+        let tempWorkDir = baseTemp.appendingPathComponent("mac-bluray-burn-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: tempWorkDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempWorkDir) }
 
@@ -187,6 +226,15 @@ public final class BurnJobManager: ObservableObject {
         case .existingISO:
             imageToBurn = sourceURL
         case .dvdVideoUDF102:
+            let sizeBytes = directorySizeBytes(at: sourceURL)
+            let check = UDFMasteringSpec.hasSufficientDiskSpace(at: tempWorkDir, requiredBytes: sizeBytes)
+            if !check.sufficient {
+                let reqGB = String(format: "%.1f", Double(sizeBytes) / 1_073_741_824.0)
+                let availGB = check.availableBytes.map { String(format: "%.1f", Double($0) / 1_073_741_824.0) } ?? "未知"
+                lastError = "临时目录剩余空间不足（需要约 \(reqGB) GB + 0.5 GB 余量，当前仅剩 \(availGB) GB）。"
+                statusMessage = "空间不足"
+                return
+            }
             statusMessage = "Stage 1: 生成 DVD-Video (UDF 1.02 + ISO) 镜像…"
             let outISO = tempWorkDir.appendingPathComponent("dvd_master.iso")
             let args = UDFMasteringSpec.dvdVideoHybridArguments(
@@ -197,6 +245,7 @@ public final class BurnJobManager: ObservableObject {
             let code = await runStreamingProcess(executable: "/usr/bin/hdiutil", arguments: args)
             guard code == 0 else {
                 lastError = "DVD-Video 镜像制作失败 (hdiutil exit \(code))"
+                statusMessage = "制盘失败"
                 return
             }
             imageToBurn = outISO
@@ -207,16 +256,23 @@ public final class BurnJobManager: ObservableObject {
                 volumeName: sanitizedVolumeName(volumeName),
                 workDir: tempWorkDir
             ) else {
+                statusMessage = "制盘失败"
                 return
             }
             imageToBurn = mastered
+        }
+
+        if let beforeDeviceWrite {
+            statusMessage = "正在安全卸载光驱卷…"
+            await beforeDeviceWrite()
         }
 
         statusMessage = "Stage 2: 正在通过 drutil 物理刻录并校验…"
         let burnArgs = DRUtilCommandBuilder.burnArguments(
             imagePath: imageToBurn.path,
             speed: speed,
-            verify: verify
+            verify: verify,
+            driveSelector: driveSelector
         )
         let burnCode = await runStreamingProcess(
             executable: DRUtilCommandBuilder.defaultExecutable,
@@ -235,7 +291,9 @@ public final class BurnJobManager: ObservableObject {
     public func runErase(
         mode: DiscEraseMode,
         driveID: String?,
-        coordinator: DriveSessionCoordinator
+        coordinator: DriveSessionCoordinator,
+        driveSelector: String? = nil,
+        beforeDeviceWrite: (@MainActor () async -> Void)? = nil
     ) async {
         guard !isRunning else { return }
         lastError = nil
@@ -252,10 +310,15 @@ public final class BurnJobManager: ObservableObject {
         }
 
         isRunning = true
+        if let beforeDeviceWrite {
+            statusMessage = "正在安全卸载光驱卷…"
+            await beforeDeviceWrite()
+        }
+
         statusMessage = "正在擦除可擦写光盘…"
         let code = await runStreamingProcess(
             executable: DRUtilCommandBuilder.defaultExecutable,
-            arguments: DRUtilCommandBuilder.eraseArguments(mode: mode)
+            arguments: DRUtilCommandBuilder.eraseArguments(mode: mode, driveSelector: driveSelector)
         )
         if let lease {
             await coordinator.release(lease)
@@ -271,40 +334,57 @@ public final class BurnJobManager: ObservableObject {
         }
     }
 
-    /// Stage 1A: Creates a blank raw image, formats with `/sbin/newfs_udf -r 2.50 --dup-meta-part-file`,
-    /// copies source contents with `COPYFILE_DISABLE=1`, strips macOS metadata, and detaches cleanly.
+    /// Stage 1A: Creates a writable `UDRW` raw image after checking free disk space, attaches
+    /// `-nomount -readwrite`, formats with `/sbin/newfs_udf -r 2.50 --dup-meta-part-file`,
+    /// copies source contents with `COPYFILE_DISABLE=1`, strips nested macOS metadata recursively,
+    /// and guarantees device detachment on every exit path.
     private func masterBluRayUDF250Image(
         sourceDirectory: URL,
         volumeName: String,
         workDir: URL
     ) async -> URL? {
         let sizeBytes = directorySizeBytes(at: sourceDirectory)
-        // Add 15% + 64 MB overhead for UDF 2.50 metadata partition duplication.
-        let imageMB = max(128, Int((Double(sizeBytes) * 1.15) / (1024.0 * 1024.0)) + 64)
-        let rawImage = workDir.appendingPathComponent("bd_udf250.cdr")
+        let imageMB = UDFMasteringSpec.recommendedUDF250ImageMB(sourceBytes: sizeBytes)
+        let requiredBytes = UInt64(imageMB) * 1024 * 1024
 
-        appendLog("估算源目录体积：\(sizeBytes / (1024 * 1024)) MB -> 创建 \(imageMB) MB 空白镜像")
+        let spaceCheck = UDFMasteringSpec.hasSufficientDiskSpace(at: workDir, requiredBytes: requiredBytes)
+        if !spaceCheck.sufficient {
+            let reqGB = String(format: "%.1f", Double(requiredBytes) / 1_073_741_824.0)
+            let availGB = spaceCheck.availableBytes.map { String(format: "%.1f", Double($0) / 1_073_741_824.0) } ?? "未知"
+            lastError = "临时目录剩余空间不足（制作 UDF 2.50 镜像需要约 \(reqGB) GB + 0.5 GB 余量，当前仅剩 \(availGB) GB）。"
+            return nil
+        }
+
+        // hdiutil -type UDRW outputs a `.dmg` raw read/write image that attaches read-write for newfs_udf.
+        let imageBase = workDir.appendingPathComponent("bd_udf250")
+        let rawImage = workDir.appendingPathComponent("bd_udf250.dmg")
+
+        appendLog("估算源目录体积：\(sizeBytes / (1024 * 1024)) MB -> 创建 \(imageMB) MB 可写母盘镜像")
         let createCode = await runStreamingProcess(
             executable: "/usr/bin/hdiutil",
-            arguments: ["create", "-size", "\(imageMB)m", "-fs", "NONE", "-layout", "NONE", "-type", "UDTO", "-o", rawImage.path]
+            arguments: UDFMasteringSpec.bluRayWritableImageCreateArguments(
+                sizeMB: imageMB,
+                outputImagePath: imageBase.path
+            )
         )
-        guard createCode == 0 else {
+        guard createCode == 0, FileManager.default.fileExists(atPath: rawImage.path) else {
             lastError = "创建空白母盘镜像失败 (hdiutil exit \(createCode))"
             return nil
         }
 
-        // Attach raw image without mounting so we can run /sbin/newfs_udf -r 2.50.
-        let attachResult = await runCaptureProcess(
+        // Attach writable raw image without mounting so we can run /sbin/newfs_udf -r 2.50.
+        let attachResult = await ProcessRunner.runCapture(
             executable: "/usr/bin/hdiutil",
-            arguments: ["attach", "-nomount", rawImage.path]
+            arguments: ["attach", "-nomount", "-readwrite", rawImage.path],
+            timeoutSeconds: 30.0
         )
         guard attachResult.exitCode == 0,
-              let devNode = String(data: attachResult.outputData, encoding: .utf8)?
+              let devNode = attachResult.outputString
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .split(whereSeparator: \.isWhitespace)
                 .first
                 .map(String.init) else {
-            lastError = "无法挂载空白镜像设备节点进行 UDF 2.50 格式化。"
+            lastError = "无法以读写模式挂载空白镜像设备节点进行 UDF 2.50 格式化。"
             return nil
         }
 
@@ -312,7 +392,7 @@ public final class BurnJobManager: ObservableObject {
         let udfArgs = UDFMasteringSpec.bluRayNewfsUDFArguments(volumeName: volumeName, rawDevicePath: rawDev)
         let formatCode = await runStreamingProcess(executable: "/sbin/newfs_udf", arguments: udfArgs)
         guard formatCode == 0 else {
-            _ = await runCaptureProcess(executable: "/usr/bin/hdiutil", arguments: ["detach", devNode])
+            await detachDiskImage(devNode: devNode)
             lastError = "UDF 2.50 格式化失败 (/sbin/newfs_udf exit \(formatCode))"
             return nil
         }
@@ -325,7 +405,7 @@ public final class BurnJobManager: ObservableObject {
             arguments: ["-o", "nobrowse", devNode, mountPoint.path]
         )
         guard mountCode == 0 else {
-            _ = await runCaptureProcess(executable: "/usr/bin/hdiutil", arguments: ["detach", devNode])
+            await detachDiskImage(devNode: devNode)
             lastError = "无法挂载已格式化的 UDF 2.50 镜像。"
             return nil
         }
@@ -336,19 +416,34 @@ public final class BurnJobManager: ObservableObject {
             extraEnvironment: ["COPYFILE_DISABLE": "1"]
         )
 
-        // Strip any macOS metadata artifacts before detaching.
-        for forbidden in UDFMasteringSpec.forbiddenStagingEntries {
-            let item = mountPoint.appendingPathComponent(forbidden)
-            try? FileManager.default.removeItem(at: item)
+        // Recursively strip nested .DS_Store, ._* AppleDouble, and Spotlight artifacts before detaching.
+        let stripped = UDFMasteringSpec.stripMetadataArtifacts(in: mountPoint)
+        if stripped > 0 {
+            appendLog("已递归清理 \(stripped) 个 macOS 元数据文件。")
         }
 
-        _ = await runCaptureProcess(executable: "/usr/bin/hdiutil", arguments: ["detach", devNode])
+        await detachDiskImage(devNode: devNode)
 
         guard copyCode == 0 else {
             lastError = "复制文件到 UDF 2.50 镜像失败 (ditto exit \(copyCode))"
             return nil
         }
         return rawImage
+    }
+
+    private func detachDiskImage(devNode: String) async {
+        let normal = await ProcessRunner.runCapture(
+            executable: "/usr/bin/hdiutil",
+            arguments: ["detach", devNode],
+            timeoutSeconds: 15.0
+        )
+        if normal.exitCode != 0 {
+            _ = await ProcessRunner.runCapture(
+                executable: "/usr/bin/hdiutil",
+                arguments: ["detach", "-force", devNode],
+                timeoutSeconds: 15.0
+            )
+        }
     }
 
     private func sanitizedVolumeName(_ name: String) -> String {
@@ -375,65 +470,26 @@ public final class BurnJobManager: ObservableObject {
         arguments: [String],
         extraEnvironment: [String: String] = [:]
     ) async -> Int32 {
-        await Task.detached(priority: .utility) { [weak self] in
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = arguments
-            if !extraEnvironment.isEmpty {
-                var env = ProcessInfo.processInfo.environment
-                for (k, v) in extraEnvironment { env[k] = v }
-                process.environment = env
+        let cancellation = ProcessCancellationHandle()
+        activeCancellation = cancellation
+
+        let result = await ProcessRunner.runStreaming(
+            executable: executable,
+            arguments: arguments,
+            extraEnvironment: extraEnvironment,
+            cancellation: cancellation
+        ) { [weak self] line in
+            Task { @MainActor [weak self] in
+                self?.appendLog(line)
             }
+        }
 
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-
-            await MainActor.run { self?.activeProcess = process }
-
-            pipe.fileHandleForReading.readabilityHandler = { handle in
-                let data = handle.availableData
-                guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-                let lines = text.components(separatedBy: .newlines).filter { !$0.isEmpty }
-                Task { @MainActor [weak self] in
-                    for line in lines { self?.appendLog(line) }
-                }
-            }
-
-            do {
-                try process.run()
-                process.waitUntilExit()
-            } catch {
-                Task { @MainActor [weak self] in
-                    self?.lastError = "无法执行 \(executable)：\(error.localizedDescription)"
-                }
-                pipe.fileHandleForReading.readabilityHandler = nil
-                return -1
-            }
-
-            pipe.fileHandleForReading.readabilityHandler = nil
-            await MainActor.run { self?.activeProcess = nil }
-            return process.terminationStatus
-        }.value
-    }
-
-    private func runCaptureProcess(executable: String, arguments: [String]) async -> (exitCode: Int32, outputData: Data) {
-        await Task.detached(priority: .utility) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = arguments
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-            do {
-                try process.run()
-                process.waitUntilExit()
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                return (process.terminationStatus, data)
-            } catch {
-                return (-1, Data())
-            }
-        }.value
+        activeCancellation = nil
+        if let launchError = result.launchError {
+            lastError = "无法执行 \(executable)：\(launchError)"
+            return -1
+        }
+        return result.exitCode
     }
 
     private func appendLog(_ line: String) {

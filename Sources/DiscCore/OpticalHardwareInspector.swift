@@ -57,34 +57,16 @@ public enum OpticalHardwareInspector {
         }
     }
 
-    /// Detects the active Java major version via `java -version` with a short timeout (non-blocking).
+    /// Detects the active Java major version via `java -version` with a short timeout (deadlock-free).
     public static func probeJavaMajorVersion(timeoutSeconds: TimeInterval = 4.0) async -> Int? {
-        await Task.detached(priority: .utility) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/java")
-            process.arguments = ["-version"]
-
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-
-            let semaphore = DispatchSemaphore(value: 0)
-            process.terminationHandler = { _ in semaphore.signal() }
-
-            do {
-                try process.run()
-            } catch {
-                return nil
-            }
-
-            if semaphore.wait(timeout: .now() + timeoutSeconds) == .timedOut && process.isRunning {
-                process.terminate()
-                return nil
-            }
-
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let output = String(data: data, encoding: .utf8) ?? ""
-            return EnvironmentDoctor.parseJavaMajorVersion(from: output)
-        }.value
+        let result = await ProcessRunner.runCapture(
+            executable: "/usr/bin/java",
+            arguments: ["-version"],
+            timeoutSeconds: timeoutSeconds
+        )
+        guard result.launchError == nil, !result.timedOut else {
+            return nil
+        }
+        return EnvironmentDoctor.parseJavaMajorVersion(from: result.outputString)
     }
 }

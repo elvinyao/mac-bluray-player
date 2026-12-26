@@ -297,6 +297,7 @@ public struct DiscInspectionResult: Sendable, Codable, Equatable {
     public let titles: [PlaylistTitle]
     public let aacsDetected: Bool
     public let aacsHandled: Bool
+    public let aacsErrorCode: Int32?
     public let bdplusDetected: Bool
     public let bdplusHandled: Bool
     public let bdjDetected: Bool
@@ -311,6 +312,7 @@ public struct DiscInspectionResult: Sendable, Codable, Equatable {
         titles: [PlaylistTitle] = [],
         aacsDetected: Bool = false,
         aacsHandled: Bool = true,
+        aacsErrorCode: Int32? = nil,
         bdplusDetected: Bool = false,
         bdplusHandled: Bool = true,
         bdjDetected: Bool = false,
@@ -324,6 +326,7 @@ public struct DiscInspectionResult: Sendable, Codable, Equatable {
         self.titles = titles
         self.aacsDetected = aacsDetected
         self.aacsHandled = aacsHandled
+        self.aacsErrorCode = aacsErrorCode
         self.bdplusDetected = bdplusDetected
         self.bdplusHandled = bdplusHandled
         self.bdjDetected = bdjDetected

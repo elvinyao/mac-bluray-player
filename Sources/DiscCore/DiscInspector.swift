@@ -190,8 +190,12 @@ public struct DiscInspector: Sendable {
     }
 
     /// Inspects a disc mount point, BDMV/VIDEO_TS folder, or ISO image off the main thread.
+    /// Applies `LIBAACS_PATH` / `LIBBDPLUS_PATH` safely on `@MainActor` before entering `Task.detached`.
     public func inspect(sourceURL: URL) async -> DiscInspectionResult {
-        await Task.detached(priority: .userInitiated) {
+        await MainActor.run {
+            decryptionBridge.applyToProcess()
+        }
+        return await Task.detached(priority: .userInitiated) {
             inspectSync(sourceURL: sourceURL)
         }.value
     }
@@ -219,9 +223,6 @@ public struct DiscInspector: Sendable {
             )
         }
 
-        // Apply LIBAACS_PATH / LIBBDPLUS_PATH (without .dylib) BEFORE calling bd_open().
-        decryptionBridge.applyToProcess()
-
         let bdmtMetadata = isISO
             ? DiscMetadata(title: fallbackName)
             : BDMTParser().resolveMetadata(discRoot: sourceURL, fallbackVolumeLabel: fallbackName)
@@ -241,9 +242,10 @@ public struct DiscInspector: Sendable {
         // Configure software region (default Region A for Japan).
         bd_set_player_setting(bd, UInt32(BLURAY_PLAYER_SETTING_REGION_CODE.rawValue), region.libblurayMask)
 
-        // Read disc-level encryption and AACS disc ID.
+        // Read disc-level encryption, AACS error code, and AACS disc ID.
         var aacsDetected = false
         var aacsHandled = true
+        var aacsErrorCode: Int32?
         var bdplusDetected = false
         var bdplusHandled = true
         var bdjDetected = false
@@ -253,6 +255,9 @@ public struct DiscInspector: Sendable {
             let info = infoPtr.pointee
             aacsDetected = info.aacs_detected != 0
             aacsHandled = info.aacs_handled != 0
+            if info.aacs_error_code != 0 {
+                aacsErrorCode = info.aacs_error_code
+            }
             bdplusDetected = info.bdplus_detected != 0
             bdplusHandled = info.bdplus_handled != 0
             bdjDetected = info.bdj_detected != 0
@@ -307,7 +312,11 @@ public struct DiscInspector: Sendable {
             var subtitleTracks: [MediaTrack] = []
 
             if let clipsPtr = info.clips, info.clip_count > 0 {
-                for cIdx in 0..<Int(info.clip_count) {
+                let clipCount = Int(info.clip_count)
+                var primaryClipIdx = 0
+                var longestClipDuration: Double = -1
+
+                for cIdx in 0..<clipCount {
                     let clip = clipsPtr[cIdx]
                     let clipID = withUnsafeBytes(of: clip.clip_id) { raw -> String in
                         let bytes = raw.prefix(while: { $0 != 0 })
@@ -318,42 +327,55 @@ public struct DiscInspector: Sendable {
                         : 0
                     clips.append(PlaylistClip(clipID: clipID, durationSeconds: clipDur))
 
-                    // Extract stream summaries from the first clip.
-                    if cIdx == 0 {
-                        if let vPtr = clip.video_streams, clip.video_stream_count > 0 {
-                            let v = vPtr[0]
-                            let (summary, interlaced, uhd) = describeVideoStream(v)
-                            videoSummary = summary
-                            isInterlaced = interlaced
-                            isUHD = uhd
-                            if uhd { anyUHD = true }
+                    // Prefer the longest clip with video streams (avoids short studio intros on seamless-branching discs).
+                    if clip.video_stream_count > 0, clipDur > longestClipDuration {
+                        longestClipDuration = clipDur
+                        primaryClipIdx = cIdx
+                    }
+                    // Scan all clips so UHD flag is never missed if clip 0 is an SDR intro.
+                    if let vPtr = clip.video_streams, clip.video_stream_count > 0 {
+                        let (_, _, clipUHD) = describeVideoStream(vPtr[0])
+                        if clipUHD {
+                            isUHD = true
+                            anyUHD = true
                         }
-                        if let aPtr = clip.audio_streams, clip.audio_stream_count > 0 {
-                            for aIdx in 0..<Int(clip.audio_stream_count) {
-                                let a = aPtr[aIdx]
-                                audioTracks.append(
-                                    MediaTrack(
-                                        id: aIdx + 1,
-                                        kind: .audio,
-                                        codec: describeAudioCodec(a.coding_type),
-                                        language: extractLang(a.lang)
-                                    )
-                                )
-                            }
-                        }
-                        if let sPtr = clip.pg_streams, clip.pg_stream_count > 0 {
-                            for sIdx in 0..<Int(clip.pg_stream_count) {
-                                let s = sPtr[sIdx]
-                                subtitleTracks.append(
-                                    MediaTrack(
-                                        id: sIdx + 1,
-                                        kind: .subtitle,
-                                        codec: "PGS",
-                                        language: extractLang(s.lang)
-                                    )
-                                )
-                            }
-                        }
+                    }
+                }
+
+                let primaryClip = clipsPtr[primaryClipIdx]
+                if let vPtr = primaryClip.video_streams, primaryClip.video_stream_count > 0 {
+                    let (summary, interlaced, uhd) = describeVideoStream(vPtr[0])
+                    videoSummary = summary
+                    isInterlaced = interlaced
+                    if uhd {
+                        isUHD = true
+                        anyUHD = true
+                    }
+                }
+                if let aPtr = primaryClip.audio_streams, primaryClip.audio_stream_count > 0 {
+                    for aIdx in 0..<Int(primaryClip.audio_stream_count) {
+                        let a = aPtr[aIdx]
+                        audioTracks.append(
+                            MediaTrack(
+                                id: aIdx + 1,
+                                kind: .audio,
+                                codec: describeAudioCodec(a.coding_type),
+                                language: extractLang(a.lang)
+                            )
+                        )
+                    }
+                }
+                if let sPtr = primaryClip.pg_streams, primaryClip.pg_stream_count > 0 {
+                    for sIdx in 0..<Int(primaryClip.pg_stream_count) {
+                        let s = sPtr[sIdx]
+                        subtitleTracks.append(
+                            MediaTrack(
+                                id: sIdx + 1,
+                                kind: .subtitle,
+                                codec: "PGS",
+                                language: extractLang(s.lang)
+                            )
+                        )
                     }
                 }
             }
@@ -393,7 +415,8 @@ public struct DiscInspector: Sendable {
 
         var warning: String?
         if aacsDetected && !aacsHandled {
-            warning = "AACS decryption failed. Open Environment Doctor to verify MakeMKV (libmmbd_new) or KEYDB.cfg."
+            let codeNote = aacsErrorCode.map { " (AACS error \($0))" } ?? ""
+            warning = "AACS decryption failed\(codeNote). Open Environment Doctor to verify MakeMKV (libmmbd_new) or KEYDB.cfg."
         } else if bdplusDetected && !bdplusHandled {
             warning = "BD+ decryption failed. MakeMKV (libmmbd_new) is strongly recommended for BD+ commercial discs."
         } else if screenPassSuspected {
@@ -408,6 +431,7 @@ public struct DiscInspector: Sendable {
             titles: classifiedTitles,
             aacsDetected: aacsDetected,
             aacsHandled: aacsHandled,
+            aacsErrorCode: aacsErrorCode,
             bdplusDetected: bdplusDetected,
             bdplusHandled: bdplusHandled,
             bdjDetected: bdjDetected,

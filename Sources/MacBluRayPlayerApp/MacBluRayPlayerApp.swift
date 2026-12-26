@@ -1,8 +1,19 @@
+import AppKit
 import DiscCore
 import SwiftUI
 
+@MainActor
+final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
+    var onWillTerminate: (@MainActor () -> Void)?
+
+    func applicationWillTerminate(_ notification: Notification) {
+        onWillTerminate?()
+    }
+}
+
 @main
 struct MacBluRayPlayerApp: App {
+    @NSApplicationDelegateAdaptor(AppLifecycleDelegate.self) private var appDelegate
     @StateObject private var viewModel = AppViewModel()
 
     var body: some Scene {
@@ -10,10 +21,10 @@ struct MacBluRayPlayerApp: App {
             MainContentView(viewModel: viewModel)
                 .frame(minWidth: 960, minHeight: 600)
                 .onAppear {
+                    appDelegate.onWillTerminate = { [weak viewModel] in
+                        viewModel?.shutdown()
+                    }
                     viewModel.start()
-                }
-                .onDisappear {
-                    viewModel.shutdown()
                 }
                 .alert(
                     "提示",
@@ -106,7 +117,11 @@ private struct MainContentView: View {
                 case .doctor:
                     DoctorView(viewModel: viewModel)
                 case .tools:
-                    ToolsView(viewModel: viewModel)
+                    ToolsView(
+                        viewModel: viewModel,
+                        ripManager: viewModel.ripManager,
+                        burnManager: viewModel.burnManager
+                    )
                 case .drive, .localSource, .none:
                     LibraryHomeView(viewModel: viewModel)
                 }

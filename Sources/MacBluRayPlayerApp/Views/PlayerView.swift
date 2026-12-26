@@ -122,6 +122,7 @@ struct PlayerView: View {
                 .foregroundStyle(.yellow)
             Text("Resolution: \(engine.videoResolution.isEmpty ? "-" : engine.videoResolution)")
             Text("Transfer:   \(engine.hdrTransferMode.rawValue)")
+            Text("Renderer:   \(engine.activeVideoOutput)")
             Text("HW Decoder: \(engine.activeHardwareDecoder)")
             Text(String(format: "Video FPS:  %.2f fps", engine.estimatedFPS))
             Text(String(format: "Bitrate:    %.0f kbps", engine.videoBitrateKbps))
@@ -320,7 +321,6 @@ struct PlayerView: View {
                         .font(.system(size: 28))
                 }
                 .buttonStyle(.plain)
-                .keyboardShortcut(.space, modifiers: [])
 
                 Button { engine.seekRelative(10) } label: {
                     Image(systemName: "goforward.10")

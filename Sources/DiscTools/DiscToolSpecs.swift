@@ -72,11 +72,90 @@ public enum UDFMasteringSpec {
         ]
     }
 
-    /// macOS metadata artifacts that must be stripped before unmounting a staged UDF 2.50 image.
+    /// Arguments for `hdiutil create` to allocate a writable raw image (`UDRW`) ready for `/sbin/newfs_udf -r 2.50`.
+    /// Using `-type UDRW` + `hdiutil attach -nomount -readwrite` ensures the block device is writable
+    /// (unlike `-type UDTO`, which attaches read-only by default and causes `newfs_udf` to fail).
+    public static func bluRayWritableImageCreateArguments(
+        sizeMB: Int,
+        outputImagePath: String
+    ) -> [String] {
+        [
+            "create",
+            "-size", "\(max(128, sizeMB))m",
+            "-fs", "NONE",
+            "-layout", "NONE",
+            "-type", "UDRW",
+            "-ov",
+            "-o", outputImagePath
+        ]
+    }
+
+    /// Computes required staging image size in MB (15% + 64 MB overhead for UDF 2.50 metadata duplication).
+    public static func recommendedUDF250ImageMB(sourceBytes: UInt64) -> Int {
+        max(128, Int((Double(sourceBytes) * 1.15) / (1024.0 * 1024.0)) + 64)
+    }
+
+    /// Checks whether the target volume hosting `directory` has enough free space for staging
+    /// (image size + 512 MB safety headroom).
+    public static func hasSufficientDiskSpace(
+        at directory: URL,
+        requiredBytes: UInt64,
+        safetyMarginBytes: UInt64 = 512 * 1024 * 1024
+    ) -> (sufficient: Bool, availableBytes: UInt64?) {
+        let values = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        let available: UInt64?
+        if let important = values?.volumeAvailableCapacityForImportantUsage, important > 0 {
+            available = UInt64(important)
+        } else if let basic = values?.volumeAvailableCapacity, basic > 0 {
+            available = UInt64(basic)
+        } else {
+            available = nil
+        }
+        guard let available else {
+            return (true, nil)
+        }
+        let needed = requiredBytes &+ safetyMarginBytes
+        return (available >= needed, available)
+    }
+
+    /// macOS metadata artifacts that must be stripped recursively before unmounting a staged UDF 2.50 image.
     public static let forbiddenStagingEntries: [String] = [
         ".DS_Store",
         ".Spotlight-V100",
         ".fseventsd",
         ".Trashes"
     ]
+
+    /// Recursively removes `.DS_Store`, `._*` AppleDouble files, `.Spotlight-V100`, `.fseventsd`,
+    /// and `.Trashes` throughout a staged UDF 2.50 tree. Returns the number of removed items.
+    @discardableResult
+    public static func stripMetadataArtifacts(in directory: URL) -> Int {
+        let fm = FileManager.default
+        let forbiddenSet = Set(forbiddenStagingEntries)
+        guard let enumerator = fm.enumerator(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: []
+        ) else {
+            return 0
+        }
+
+        var targets: [URL] = []
+        for case let itemURL as URL in enumerator {
+            let name = itemURL.lastPathComponent
+            if forbiddenSet.contains(name) || name.hasPrefix("._") {
+                targets.append(itemURL)
+                enumerator.skipDescendants()
+            }
+        }
+
+        // Remove deepest paths first so parent directories never interfere with children.
+        var removedCount = 0
+        for target in targets.sorted(by: { $0.path.count > $1.path.count }) {
+            if (try? fm.removeItem(at: target)) != nil {
+                removedCount += 1
+            }
+        }
+        return removedCount
+    }
 }

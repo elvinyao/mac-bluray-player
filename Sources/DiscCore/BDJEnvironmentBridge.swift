@@ -98,6 +98,8 @@ public struct BDJEnvironmentBridge: Sendable, Equatable {
     }
 
     /// Applies `LIBBLURAY_CP` and optional `JAVA_HOME` to the current process before `bd://menu`.
+    /// Restricted to `@MainActor` because POSIX `setenv` is not thread-safe.
+    @MainActor
     public func applyToProcess() {
         #if canImport(Darwin)
         if let cp = discoverJars().classpath {

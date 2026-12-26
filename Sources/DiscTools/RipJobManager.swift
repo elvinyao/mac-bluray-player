@@ -111,15 +111,15 @@ public final class RipJobManager: ObservableObject {
     @Published public private(set) var logLines: [String] = []
     @Published public private(set) var lastError: String?
 
-    private var activeProcess: Process?
+    private var activeCancellation: ProcessCancellationHandle?
     private var activeLease: DriveLease?
     private weak var coordinator: DriveSessionCoordinator?
 
     public init() {}
 
     public func cancelCurrentJob() {
-        if let proc = activeProcess, proc.isRunning {
-            proc.terminate()
+        if let handle = activeCancellation {
+            handle.cancel()
             appendLog("已请求取消当前任务。")
         }
     }
@@ -237,59 +237,38 @@ public final class RipJobManager: ObservableObject {
         isRunning = true
         statusMessage = title
 
-        let exitCode: Int32 = await Task.detached(priority: .utility) { [weak self] in
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = arguments
+        let cancellation = ProcessCancellationHandle()
+        activeCancellation = cancellation
 
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-
-            await MainActor.run {
-                self?.activeProcess = process
+        let result = await ProcessRunner.runStreaming(
+            executable: executable,
+            arguments: arguments,
+            cancellation: cancellation
+        ) { [weak self] line in
+            Task { @MainActor [weak self] in
+                self?.consumeOutputLine(line)
             }
+        }
 
-            pipe.fileHandleForReading.readabilityHandler = { handle in
-                let data = handle.availableData
-                guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
-                let lines = chunk.components(separatedBy: .newlines).filter { !$0.isEmpty }
-                Task { @MainActor [weak self] in
-                    for line in lines {
-                        self?.consumeOutputLine(line)
-                    }
-                }
-            }
-
-            do {
-                try process.run()
-                process.waitUntilExit()
-            } catch {
-                Task { @MainActor [weak self] in
-                    self?.lastError = "启动进程失败：\(error.localizedDescription)"
-                }
-                pipe.fileHandleForReading.readabilityHandler = nil
-                return -1
-            }
-
-            pipe.fileHandleForReading.readabilityHandler = nil
-            return process.terminationStatus
-        }.value
-
-        activeProcess = nil
+        activeCancellation = nil
         if let lease = activeLease {
             await coordinator.release(lease)
             activeLease = nil
         }
 
         isRunning = false
-        if exitCode == 0 {
+        if let launchError = result.launchError {
+            lastError = "启动进程失败：\(launchError)"
+            statusMessage = "启动失败"
+        } else if cancellation.isCancelled {
+            statusMessage = "任务已取消"
+        } else if result.exitCode == 0 {
             progress = 1.0
             statusMessage = "完成：\(title)"
             appendLog("✓ 任务完成 (exit 0)")
         } else if lastError == nil {
-            lastError = "任务异常退出 (exit \(exitCode))，请查看下方日志。"
-            statusMessage = "失败 (exit \(exitCode))"
+            lastError = "任务异常退出 (exit \(result.exitCode))，请查看下方日志。"
+            statusMessage = "失败 (exit \(result.exitCode))"
         }
     }
 

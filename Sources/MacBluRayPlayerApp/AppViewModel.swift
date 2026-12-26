@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import DiscCore
+import DiscTools
 import Foundation
 import PlayerEngine
 import SwiftUI
@@ -14,7 +15,7 @@ public enum SidebarDestination: Hashable {
 }
 
 /// Central macOS application state coordinating `OpticalDriveMonitor`, `DriveSessionCoordinator`,
-/// `DiscInspector`, `DiscBookmarkStore`, and `MPVEngine`.
+/// `DiscInspector`, `DiscBookmarkStore`, `MPVEngine`, `RipJobManager`, and `BurnJobManager`.
 @MainActor
 public final class AppViewModel: ObservableObject {
     @Published public var selectedDestination: SidebarDestination? = .localSource
@@ -38,9 +39,14 @@ public final class AppViewModel: ObservableObject {
     public let engine = MPVEngine()
     public let sessionCoordinator = DriveSessionCoordinator()
     public let bookmarkStore: DiscBookmarkStore
+    /// Hoisted out of `ToolsView` so switching sidebar tabs never destroys running rip/burn jobs.
+    public let ripManager = RipJobManager()
+    public let burnManager = BurnJobManager()
 
     private var activeLease: DriveLease?
     private var activeDriveID: String?
+    private var inspectionTask: Task<Void, Never>?
+    private var hasStarted = false
     private var cancellables: Set<AnyCancellable> = []
 
     public init() {
@@ -68,14 +74,21 @@ public final class AppViewModel: ObservableObject {
     }
 
     public func start() {
+        guard !hasStarted else { return }
+        hasStarted = true
         driveMonitor.start()
         refreshDiagnostics()
     }
 
     public func shutdown() {
+        inspectionTask?.cancel()
+        inspectionTask = nil
+        ripManager.cancelCurrentJob()
+        burnManager.cancelCurrentJob()
         saveCurrentBookmark()
         engine.shutdown()
         driveMonitor.stop()
+        hasStarted = false
     }
 
     public func currentDecryptionBridge() -> DecryptionBridge {
@@ -144,7 +157,7 @@ public final class AppViewModel: ObservableObject {
     }
 
     private func inspect(url: URL, driveID: String?) {
-        stopPlayback()
+        inspectionTask?.cancel()
         isInspecting = true
         currentInspection = nil
         activeBookmark = nil
@@ -157,14 +170,20 @@ public final class AppViewModel: ObservableObject {
             region: bluRayRegion
         )
 
-        Task {
+        inspectionTask = Task { [weak self] in
+            guard let self else { return }
+            await self.stopPlaybackAndReleaseLease()
+            guard !Task.isCancelled else { return }
+
             var lease: DriveLease?
             if let driveID {
                 do {
-                    lease = try await sessionCoordinator.acquire(driveID: driveID, role: .inspecting)
+                    lease = try await self.sessionCoordinator.acquire(driveID: driveID, role: .inspecting)
                 } catch {
-                    self.isInspecting = false
-                    self.alertMessage = error.localizedDescription
+                    if !Task.isCancelled {
+                        self.isInspecting = false
+                        self.alertMessage = error.localizedDescription
+                    }
                     return
                 }
             }
@@ -172,9 +191,10 @@ public final class AppViewModel: ObservableObject {
             let result = await inspector.inspect(sourceURL: url)
 
             if let lease {
-                await sessionCoordinator.release(lease)
+                await self.sessionCoordinator.release(lease)
             }
 
+            guard !Task.isCancelled else { return }
             self.currentInspection = result
             if let discID = result.discID {
                 self.activeBookmark = self.bookmarkStore.load(discID: discID)
@@ -190,13 +210,26 @@ public final class AppViewModel: ObservableObject {
         guard let inspection = currentInspection else { return }
 
         Task {
-            await acquirePlayLeaseIfNeeded()
+            do {
+                try await acquirePlayLeaseIfNeeded()
+            } catch {
+                alertMessage = error.localizedDescription
+                return
+            }
+
             engine.decryptionBridge = currentDecryptionBridge()
             activePlaylist = title
 
             // Automatically default to BWDIF Auto for interlaced Japanese concerts/DVDs.
             if title.isInterlaced && engine.deinterlaceMode == .off {
                 engine.deinterlaceMode = .auto
+            }
+
+            // Queue resume bookmark deterministically for MPV_EVENT_FILE_LOADED (no arbitrary sleep).
+            if resumeFromBookmark, let bookmark = activeBookmark, bookmark.playlistID == title.playlistID {
+                engine.setPendingResume(bookmark)
+            } else {
+                engine.setPendingResume(nil)
             }
 
             do {
@@ -213,21 +246,8 @@ public final class AppViewModel: ObservableObject {
                 }
 
                 isShowingPlayer = true
-
-                if resumeFromBookmark, let bookmark = activeBookmark, bookmark.playlistID == title.playlistID {
-                    try? await Task.sleep(nanoseconds: 600_000_000)
-                    engine.seek(to: bookmark.positionSeconds)
-                    if let aid = bookmark.audioTrackID {
-                        engine.selectAudioTrack(aid)
-                    }
-                    if let sid = bookmark.subtitleTrackID {
-                        engine.selectSubtitleTrack(sid)
-                    }
-                    if bookmark.subtitleDelaySeconds != 0 {
-                        engine.setSubtitleDelay(bookmark.subtitleDelaySeconds)
-                    }
-                }
             } catch {
+                engine.setPendingResume(nil)
                 alertMessage = error.localizedDescription
                 await releasePlayLeaseIfNeeded()
             }
@@ -237,7 +257,13 @@ public final class AppViewModel: ObservableObject {
     public func playMenuMode() {
         guard let inspection = currentInspection else { return }
         Task {
-            await acquirePlayLeaseIfNeeded()
+            do {
+                try await acquirePlayLeaseIfNeeded()
+            } catch {
+                alertMessage = error.localizedDescription
+                return
+            }
+
             engine.decryptionBridge = currentDecryptionBridge()
             do {
                 try engine.loadBluRayMenu(discPath: inspection.sourceURL.path)
@@ -258,6 +284,7 @@ public final class AppViewModel: ObservableObject {
 
         Task {
             engine.decryptionBridge = currentDecryptionBridge()
+            engine.setPendingResume(nil)
             do {
                 try engine.loadFile(url: url)
                 isShowingPlayer = true
@@ -274,6 +301,15 @@ public final class AppViewModel: ObservableObject {
         Task {
             await releasePlayLeaseIfNeeded()
         }
+    }
+
+    /// Stops playback and awaits release of the active `DriveLease` before returning,
+    /// preventing race conditions when handing off an optical drive to ripping, burning, or eject.
+    public func stopPlaybackAndReleaseLease() async {
+        saveCurrentBookmark()
+        engine.stop()
+        isShowingPlayer = false
+        await releasePlayLeaseIfNeeded()
     }
 
     public func saveCurrentBookmark() {
@@ -297,11 +333,11 @@ public final class AppViewModel: ObservableObject {
     }
 
     public func ejectDrive(_ drive: OpticalDrive) {
-        if activeDriveID == drive.id {
-            stopPlayback()
-            currentInspection = nil
-        }
         Task {
+            if activeDriveID == drive.id {
+                await stopPlaybackAndReleaseLease()
+                currentInspection = nil
+            }
             do {
                 try await driveMonitor.eject(bsdName: drive.bsdName)
             } catch {
@@ -341,11 +377,9 @@ public final class AppViewModel: ObservableObject {
         }
     }
 
-    private func acquirePlayLeaseIfNeeded() async {
+    private func acquirePlayLeaseIfNeeded() async throws {
         guard let driveID = activeDriveID, activeLease == nil else { return }
-        if let lease = try? await sessionCoordinator.acquire(driveID: driveID, role: .playing) {
-            activeLease = lease
-        }
+        activeLease = try await sessionCoordinator.acquire(driveID: driveID, role: .playing)
     }
 
     private func releasePlayLeaseIfNeeded() async {

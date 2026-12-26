@@ -31,7 +31,11 @@ let nativeSwiftSettings: [SwiftSetting] = [
 ]
 
 let nativeLinkerSettings: [LinkerSetting] = [
-    .unsafeFlags(["-L\(nativeLibPath)"])
+    .unsafeFlags([
+        "-L\(nativeLibPath)",
+        "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
+        "-Xlinker", "-rpath", "-Xlinker", nativeLibPath
+    ])
 ]
 
 let package = Package(

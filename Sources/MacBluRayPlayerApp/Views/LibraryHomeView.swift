@@ -63,6 +63,7 @@ struct LibraryHomeView: View {
                 if let warning = inspection.warningMessage {
                     let advice = DecryptionErrorAdvisor.advise(
                         rawError: warning,
+                        aacsErrorCode: inspection.aacsErrorCode,
                         isUHD: inspection.mediaType == .uhdBluRay
                     )
                     VStack(alignment: .leading, spacing: 6) {
