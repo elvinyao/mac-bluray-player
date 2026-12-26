@@ -9,6 +9,9 @@ on:
         default: false
         type: boolean
 
+permissions:
+  contents: read
+
 concurrency:
   group: custom-deps-${{ github.ref }}
   cancel-in-progress: true
@@ -58,10 +61,13 @@ jobs:
         run: |
           ./scripts/build-app.sh --release
 
-      - name: Verify libdvdnav linkage and optional BD-J JARs
+      - name: Verify libdvdnav linkage, dlopen libs, and optional BD-J JARs
         run: |
           MPV_DYLIB="build/MacBluRayPlayer.app/Contents/Frameworks/libmpv.2.dylib"
           test -f "${MPV_DYLIB}"
+          test -f "build/MacBluRayPlayer.app/Contents/Frameworks/libdvdcss.2.dylib"
+          test -f "build/MacBluRayPlayer.app/Contents/Frameworks/libMoltenVK.dylib"
+          test -f "build/MacBluRayPlayer.app/Contents/Resources/vulkan/icd.d/MoltenVK_icd.json"
           echo "==> Checking libdvdnav linkage in bundled libmpv:"
           otool -L "${MPV_DYLIB}" | grep -i dvdnav
           if [[ "${{ inputs.with_bdj }}" == "true" ]]; then

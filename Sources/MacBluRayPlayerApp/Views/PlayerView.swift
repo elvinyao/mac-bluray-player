@@ -1,19 +1,37 @@
 import DiscCore
+import Foundation
 import PlayerEngine
 import SwiftUI
 
-/// Native player view embedding `MPVVideoView` with floating HUD, Phase 3 Stats OSD & Always-on-Top,
-/// Phase 4 unified `libmpv 0.42+` BD-J/HDMV Menu Mode D-Pad + 1-click Title Mode fallback,
+/// Native player view embedding `MPVVideoView` with auto-hiding HUD, Phase 3 Stats OSD & Always-on-Top,
+/// Phase 4 unified `libmpv 0.42+` BD-J/HDMV Menu Mode D-Pad + keyboard `discnav` + 1-click Title Mode fallback,
 /// and Chinese troubleshooting error overlay.
 struct PlayerView: View {
     @ObservedObject var viewModel: AppViewModel
     @ObservedObject var engine: MPVEngine
 
+    @FocusState private var isPlayerFocused: Bool
     @State private var showTrackPopover = false
     @State private var showPlaylistDrawer = false
     @State private var showMenuRemote = false
     @State private var isScrubbing = false
     @State private var scrubTime: Double = 0
+    @State private var volumeDraft: Double?
+    @State private var lastVolumeDispatchUptime: TimeInterval = 0
+
+    @State private var isHUDVisible = true
+    @State private var isHoveringHUD = false
+    @State private var hudHideTask: Task<Void, Never>?
+    @State private var lastHoverLocation: CGPoint?
+
+    private var shouldShowHUD: Bool {
+        isHUDVisible
+            || isHoveringHUD
+            || isScrubbing
+            || showTrackPopover
+            || engine.lastError != nil
+            || (engine.isPaused && !engine.isDiscMenuActive)
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -34,6 +52,7 @@ struct PlayerView: View {
                     }
                     .padding(.top, 78)
                     .padding(.leading, 16)
+                    .allowsHitTesting(false)
                 }
 
                 if engine.isLoading {
@@ -46,6 +65,7 @@ struct PlayerView: View {
                     }
                     .padding(16)
                     .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
+                    .allowsHitTesting(false)
                 }
 
                 if let error = engine.lastError {
@@ -87,6 +107,11 @@ struct PlayerView: View {
 
                 VStack(spacing: 10) {
                     topHUD
+                        .opacity(shouldShowHUD ? 1 : 0)
+                        .allowsHitTesting(shouldShowHUD)
+                        .onHover { hovering in
+                            handleHUDHoverChange(hovering)
+                        }
 
                     if engine.menuExternalSubtitleWarning {
                         menuSubtitleWarningBanner
@@ -94,16 +119,47 @@ struct PlayerView: View {
 
                     Spacer()
 
-                    if engine.mode == .menu && (showMenuRemote || engine.isDiscMenuActive) {
+                    if engine.mode == .menu && (showMenuRemote || (engine.isDiscMenuActive && shouldShowHUD)) {
                         HStack {
                             Spacer()
                             bdMenuRemotePad
+                                .onHover { hovering in
+                                    handleHUDHoverChange(hovering)
+                                }
                         }
                     }
 
                     bottomHUD
+                        .opacity(shouldShowHUD ? 1 : 0)
+                        .allowsHitTesting(shouldShowHUD)
+                        .onHover { hovering in
+                            handleHUDHoverChange(hovering)
+                        }
                 }
                 .padding(16)
+                .animation(.easeInOut(duration: 0.2), value: shouldShowHUD)
+            }
+            .onContinuousHover { phase in
+                switch phase {
+                case let .active(location):
+                    let movedSignificantly: Bool
+                    if let prev = lastHoverLocation {
+                        let dx = location.x - prev.x
+                        let dy = location.y - prev.y
+                        movedSignificantly = (dx * dx + dy * dy) >= 4.0
+                    } else {
+                        movedSignificantly = true
+                    }
+                    if movedSignificantly {
+                        lastHoverLocation = location
+                        revealHUDAndScheduleAutoHide()
+                    }
+                case .ended:
+                    lastHoverLocation = nil
+                    if !isHoveringHUD {
+                        scheduleHUDAutoHide(delaySeconds: 1.5)
+                    }
+                }
             }
 
             if showPlaylistDrawer {
@@ -113,6 +169,106 @@ struct PlayerView: View {
                     .background(.regularMaterial)
             }
         }
+        .focusable()
+        .focusEffectDisabled()
+        .focused($isPlayerFocused)
+        .onKeyPress(keys: [.upArrow, .downArrow, .leftArrow, .rightArrow, .return]) { press in
+            if engine.isDiscMenuActive {
+                switch press.key {
+                case .upArrow:
+                    engine.sendDiscNav(.up)
+                    return .handled
+                case .downArrow:
+                    engine.sendDiscNav(.down)
+                    return .handled
+                case .leftArrow:
+                    engine.sendDiscNav(.left)
+                    return .handled
+                case .rightArrow:
+                    engine.sendDiscNav(.right)
+                    return .handled
+                case .return:
+                    engine.sendDiscNav(.select)
+                    return .handled
+                default:
+                    return .ignored
+                }
+            }
+
+            switch press.key {
+            case .leftArrow:
+                engine.seekRelative(-10)
+                revealHUDAndScheduleAutoHide()
+                return .handled
+            case .rightArrow:
+                engine.seekRelative(10)
+                revealHUDAndScheduleAutoHide()
+                return .handled
+            default:
+                return .ignored
+            }
+        }
+        .onAppear {
+            isPlayerFocused = true
+            revealHUDAndScheduleAutoHide()
+        }
+        .onChange(of: engine.isDiscMenuActive) { _, active in
+            if active {
+                isPlayerFocused = true
+                scheduleHUDAutoHide(delaySeconds: 2.0)
+            }
+        }
+        .onChange(of: showTrackPopover) { _, open in
+            if open {
+                hudHideTask?.cancel()
+            } else {
+                scheduleHUDAutoHide()
+            }
+        }
+        .onDisappear {
+            hudHideTask?.cancel()
+            hudHideTask = nil
+            // Ensure closing the player window cleanly stops audio and releases DriveLease + IOPMAssertion.
+            if viewModel.isShowingPlayer || engine.isActive {
+                viewModel.stopPlayback()
+            }
+        }
+    }
+
+    private func handleHUDHoverChange(_ hovering: Bool) {
+        isHoveringHUD = hovering
+        if hovering {
+            isHUDVisible = true
+            hudHideTask?.cancel()
+        } else {
+            scheduleHUDAutoHide()
+        }
+    }
+
+    private func revealHUDAndScheduleAutoHide() {
+        if !isHUDVisible {
+            isHUDVisible = true
+        }
+        scheduleHUDAutoHide()
+    }
+
+    private func scheduleHUDAutoHide(delaySeconds: Double = 2.8) {
+        hudHideTask?.cancel()
+        hudHideTask = Task {
+            try? await Task.sleep(for: .seconds(delaySeconds))
+            guard !Task.isCancelled else { return }
+            if !isHoveringHUD && !isScrubbing && !showTrackPopover && engine.lastError == nil {
+                if !engine.isPaused || engine.isDiscMenuActive {
+                    isHUDVisible = false
+                }
+            }
+        }
+    }
+
+    private func clampedTime(_ value: Double) -> Double {
+        let maxDuration = max(engine.duration, 1)
+        guard value.isFinite else { return 0 }
+        return min(max(value, 0), maxDuration)
     }
 
     private var statsOSDCard: some View {
@@ -287,14 +443,20 @@ struct PlayerView: View {
 
                 Slider(
                     value: Binding(
-                        get: { isScrubbing ? scrubTime : engine.currentTime },
-                        set: { scrubTime = $0 }
+                        get: { clampedTime(isScrubbing ? scrubTime : engine.currentTime) },
+                        set: { scrubTime = clampedTime($0) }
                     ),
                     in: 0...max(engine.duration, 1),
                     onEditingChanged: { editing in
-                        isScrubbing = editing
-                        if !editing {
-                            engine.seek(to: scrubTime)
+                        if editing {
+                            scrubTime = clampedTime(engine.currentTime)
+                            isScrubbing = true
+                            hudHideTask?.cancel()
+                        } else {
+                            let target = clampedTime(scrubTime)
+                            isScrubbing = false
+                            engine.seek(to: target)
+                            scheduleHUDAutoHide()
                         }
                     }
                 )
@@ -341,10 +503,27 @@ struct PlayerView: View {
 
                 Slider(
                     value: Binding(
-                        get: { engine.volume },
-                        set: { engine.setVolume($0) }
+                        get: { volumeDraft ?? engine.volume },
+                        set: { newValue in
+                            let clamped = min(max(newValue, 0), 130)
+                            volumeDraft = clamped
+                            let now = ProcessInfo.processInfo.systemUptime
+                            if now - lastVolumeDispatchUptime >= 0.033 {
+                                lastVolumeDispatchUptime = now
+                                engine.setVolume(clamped)
+                            }
+                        }
                     ),
-                    in: 0...130
+                    in: 0...130,
+                    onEditingChanged: { editing in
+                        if !editing {
+                            if let finalVolume = volumeDraft {
+                                lastVolumeDispatchUptime = ProcessInfo.processInfo.systemUptime
+                                engine.setVolume(finalVolume)
+                            }
+                            volumeDraft = nil
+                        }
+                    }
                 )
                 .frame(width: 90)
 
