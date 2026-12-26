@@ -18,13 +18,106 @@ final class Phase3To5Tests: XCTestCase {
         XCTAssertTrue(HDRTransferMode.hlg.isHDR)
         XCTAssertFalse(HDRTransferMode.sdr.isHDR)
 
+        // SDR OpenGL vo=libmpv (supportsNativeMetalEDR == false) must never enable target-colorspace-hint.
+        XCTAssertFalse(
+            MPVPlaybackConfigBuilder.shouldEnableTargetColorspaceHint(
+                isHDRTransfer: true,
+                supportsNativeMetalEDR: false
+            )
+        )
+        XCTAssertTrue(
+            MPVPlaybackConfigBuilder.shouldEnableTargetColorspaceHint(
+                isHDRTransfer: true,
+                supportsNativeMetalEDR: true
+            )
+        )
+        XCTAssertFalse(
+            MPVPlaybackConfigBuilder.shouldEnableTargetColorspaceHint(
+                isHDRTransfer: false,
+                supportsNativeMetalEDR: true
+            )
+        )
+
         XCTAssertEqual(MPVPlaybackConfigBuilder.clampedSubtitleHDRPeak(120), 120)
         XCTAssertEqual(MPVPlaybackConfigBuilder.clampedSubtitleHDRPeak(2), 10)
         XCTAssertEqual(MPVPlaybackConfigBuilder.clampedSubtitleHDRPeak(2500), 1000)
 
         XCTAssertEqual(MPVPlaybackConfigBuilder.discNavCommand(for: .select), ["discnav", "select"])
         XCTAssertEqual(MPVPlaybackConfigBuilder.discNavCommand(for: .popup), ["discnav", "popup"])
-        XCTAssertEqual(MPVPlaybackConfigBuilder.discNavCommand(for: .mouseMove), ["discnav", "mouse_move"])
+        XCTAssertEqual(MPVPlaybackConfigBuilder.discNavCommand(for: .mouseMove), ["discnav", "mouse-move"])
+        XCTAssertEqual(MPVPlaybackConfigBuilder.discNavCommand(for: .mouseClick), ["discnav", "mouse-click"])
+        XCTAssertEqual(MPVPlaybackConfigBuilder.discNavCommand(for: .mouse), ["discnav", "mouse-click"])
+    }
+
+    func testProgressiveZeroCopyHWDecDVDTargetRegionAndEndFileBookmarkPolicy() {
+        // 4K progressive playback in .auto mode must stay on zero-copy videotoolbox.
+        XCTAssertEqual(
+            MPVPlaybackConfigBuilder.resolvedHardwareDecoder(isInterlaced: false, deinterlaceMode: .auto),
+            "videotoolbox"
+        )
+        XCTAssertEqual(
+            MPVPlaybackConfigBuilder.resolvedHardwareDecoder(isInterlaced: true, deinterlaceMode: .auto),
+            "videotoolbox-copy"
+        )
+        XCTAssertEqual(
+            MPVPlaybackConfigBuilder.resolvedHardwareDecoder(isInterlaced: false, deinterlaceMode: .bob60p),
+            "videotoolbox-copy"
+        )
+
+        // DVD title targeting and Blu-ray region mapping.
+        XCTAssertEqual(MPVPlaybackConfigBuilder.dvdTarget(), "dvd://")
+        XCTAssertEqual(MPVPlaybackConfigBuilder.dvdTarget(titleID: nil), "dvd://")
+        XCTAssertEqual(MPVPlaybackConfigBuilder.dvdTarget(titleID: 0), "dvd://")
+        XCTAssertEqual(MPVPlaybackConfigBuilder.dvdTarget(titleID: 3), "dvd://3")
+
+        XCTAssertEqual(MPVPlaybackConfigBuilder.bluRayRegionOptionValue(for: .regionA), "a")
+        XCTAssertEqual(MPVPlaybackConfigBuilder.bluRayRegionOptionValue(for: .regionB), "b")
+        XCTAssertEqual(MPVPlaybackConfigBuilder.bluRayRegionOptionValue(for: .regionC), "c")
+
+        // Resume bookmark must survive STOP/REDIRECT emitted by `loadfile ... replace`,
+        // and only clear on ERROR or natural EOF.
+        XCTAssertFalse(MPVPlaybackConfigBuilder.shouldClearPendingResume(for: .stop))
+        XCTAssertFalse(MPVPlaybackConfigBuilder.shouldClearPendingResume(for: .redirect))
+        XCTAssertFalse(MPVPlaybackConfigBuilder.shouldClearPendingResume(for: .quit))
+        XCTAssertTrue(MPVPlaybackConfigBuilder.shouldClearPendingResume(for: .error))
+        XCTAssertTrue(MPVPlaybackConfigBuilder.shouldClearPendingResume(for: .eof))
+    }
+
+    @MainActor
+    func testMPVEngineDeinitAndShutdownInvokeRenderDetachAndResetState() throws {
+        var deinitDetachCount = 0
+        try autoreleasepool {
+            let engine = MPVEngine()
+            engine.bluRayRegion = .regionB
+            try engine.initializeIfNeeded()
+            engine.onBeforeShutdown = {
+                deinitDetachCount += 1
+            }
+            // Drop without explicit shutdown(): deinit must invoke render-context detach BEFORE mpv_terminate_destroy.
+        }
+        XCTAssertEqual(deinitDetachCount, 1, "MPVEngine.deinit must invoke onBeforeShutdown before destroying mpv_handle")
+
+        var shutdownDetachCount = 0
+        let engine = MPVEngine()
+        try engine.initializeIfNeeded()
+        engine.onBeforeShutdown = {
+            shutdownDetachCount += 1
+        }
+        let bookmark = DiscBookmark(discID: "dvd-test", playlistID: 2, positionSeconds: 42.0)
+        engine.setPendingResume(bookmark)
+        try engine.loadDVD(discPath: "/nonexistent/dvd", titleID: 2)
+        XCTAssertEqual(engine.pendingResumeBookmark, bookmark, "loadDVD must preserve queued resume bookmark")
+
+        engine.shutdown()
+        XCTAssertEqual(shutdownDetachCount, 1)
+        XCTAssertFalse(engine.isReady)
+        XCTAssertFalse(engine.isActive)
+        XCTAssertFalse(engine.isLoading)
+        XCTAssertNil(engine.rawHandle)
+        XCTAssertNil(engine.pendingResumeBookmark)
+        XCTAssertEqual(engine.hdrTransferMode, .sdr)
+        XCTAssertEqual(engine.videoResolution, "")
+        XCTAssertEqual(engine.currentChapterIndex, -1)
     }
 
     // MARK: - Phase 4: BD-J Environment Bridge (.jar discovery)
@@ -43,11 +136,14 @@ final class Phase3To5Tests: XCTestCase {
         try Data().write(to: tmpDir.appendingPathComponent("libbluray-j2se-1.4.0.jar"))
         XCTAssertFalse(emptyBridge.discoverJars().isComplete)
 
-        // Both required JARs present -> complete & valid classpath
+        // Both required JARs present in the same dir -> complete & single-path LIBBLURAY_CP (j2se JAR)
         try Data().write(to: tmpDir.appendingPathComponent("libbluray-awt-j2se-1.4.0.jar"))
         let status = emptyBridge.discoverJars()
         XCTAssertTrue(status.isComplete)
-        XCTAssertEqual(status.classpath, "\(tmpDir.path)/libbluray-j2se-1.4.0.jar:\(tmpDir.path)/libbluray-awt-j2se-1.4.0.jar")
+        XCTAssertEqual(status.j2seJarPath, "\(tmpDir.path)/libbluray-j2se-1.4.0.jar")
+        XCTAssertEqual(status.awtJarPath, "\(tmpDir.path)/libbluray-awt-j2se-1.4.0.jar")
+        XCTAssertEqual(status.classpath, "\(tmpDir.path)/libbluray-j2se-1.4.0.jar")
+        XCTAssertFalse(status.classpath?.contains(":") ?? true)
         XCTAssertEqual(emptyBridge.evaluateJarReadiness().severity, .ok)
     }
 

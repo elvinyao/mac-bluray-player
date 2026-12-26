@@ -39,14 +39,51 @@ public final class DiscBookmarkStore: @unchecked Sendable {
         self.storageURL = storageURL
     }
 
-    /// Computes a deterministic SHA-256 fingerprint for a Blu-ray (`BDMV`) or DVD (`VIDEO_TS`) root directory.
+    /// Computes a deterministic SHA-256 fingerprint for a Blu-ray (`BDMV`) directory, DVD (`VIDEO_TS`)
+    /// directory, or `.iso` image file (size + head/tail 64 KB SHA-256).
     public static func computeFingerprint(for discRoot: URL) -> String? {
         let fm = FileManager.default
-        let bdmvDir = discRoot.appendingPathComponent("BDMV", isDirectory: true)
-        let videoTSDir = discRoot.appendingPathComponent("VIDEO_TS", isDirectory: true)
+        let normalizedRoot = DiscInspector.normalizedDiscRootURL(for: discRoot)
+
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: normalizedRoot.path, isDirectory: &isDir) else {
+            return nil
+        }
 
         var hasher = SHA256()
         var hashedAnything = false
+
+        if !isDir.boolValue {
+            guard let attrs = try? fm.attributesOfItem(atPath: normalizedRoot.path),
+                  let fileSize = (attrs[.size] as? NSNumber)?.uint64Value,
+                  fileSize > 0,
+                  let handle = try? FileHandle(forReadingFrom: normalizedRoot) else {
+                return nil
+            }
+            defer { try? handle.close() }
+
+            let sampleSize = 65_536
+            hasher.update(data: Data("ISO:\(fileSize):".utf8))
+            if let head = try? handle.read(upToCount: sampleSize), !head.isEmpty {
+                hasher.update(data: head)
+                hashedAnything = true
+            }
+            if fileSize > UInt64(sampleSize) {
+                let tailOffset = fileSize - UInt64(sampleSize)
+                if (try? handle.seek(toOffset: tailOffset)) != nil,
+                   let tail = try? handle.read(upToCount: sampleSize),
+                   !tail.isEmpty {
+                    hasher.update(data: tail)
+                    hashedAnything = true
+                }
+            }
+            guard hashedAnything else { return nil }
+            let digest = hasher.finalize()
+            return digest.map { String(format: "%02x", $0) }.joined()
+        }
+
+        let bdmvDir = normalizedRoot.appendingPathComponent("BDMV", isDirectory: true)
+        let videoTSDir = normalizedRoot.appendingPathComponent("VIDEO_TS", isDirectory: true)
 
         if fm.fileExists(atPath: bdmvDir.path) {
             hasher.update(data: Data("BDMV:".utf8))

@@ -75,19 +75,22 @@ public actor DriveSessionCoordinator {
     public static func isVirtualDiskImage(
         ioRegistryClass: String? = nil,
         deviceModel: String? = nil,
-        protocolName: String? = nil
+        protocolName: String? = nil,
+        devicePath: String? = nil
     ) -> Bool {
-        if let ioClass = ioRegistryClass,
-           ioClass.localizedCaseInsensitiveContains("IOHDIXHDDrive") ||
-           ioClass.localizedCaseInsensitiveContains("AppleDiskImage") {
-            return true
+        for candidate in [ioRegistryClass, devicePath].compactMap({ $0 }) {
+            if candidate.localizedCaseInsensitiveContains("IOHDIXHDDrive") ||
+               candidate.localizedCaseInsensitiveContains("AppleDiskImage") {
+                return true
+            }
         }
         if let model = deviceModel,
            model.localizedCaseInsensitiveContains("Disk Image") {
             return true
         }
         if let proto = protocolName,
-           proto.localizedCaseInsensitiveContains("Disk Image") {
+           proto.localizedCaseInsensitiveContains("Disk Image") ||
+           proto.localizedCaseInsensitiveContains("Virtual Interface") {
             return true
         }
         return false

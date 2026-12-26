@@ -3,38 +3,122 @@ import Darwin
 #endif
 import Foundation
 
+/// Thread-safe process environment snapshot and `@MainActor`-serialized mutation cache.
+/// Eliminates data races between `@MainActor` `setenv`/`unsetenv` calls and background threads
+/// reading `ProcessInfo.processInfo.environment` / C `environ`.
+internal final class ProcessEnvironmentStore: @unchecked Sendable {
+    static let shared = ProcessEnvironmentStore()
+
+    private let lock = NSLock()
+    private var snapshot: [String: String]
+
+    private init() {
+        self.snapshot = ProcessInfo.processInfo.environment
+    }
+
+    /// Returns a thread-safe copy of the environment without touching global C `environ`.
+    func currentEnvironment() -> [String: String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return snapshot
+    }
+
+    /// Updates a process environment variable on `@MainActor`, skipping redundant `setenv`/`unsetenv`
+    /// calls when the cached value already matches.
+    @MainActor
+    @discardableResult
+    func apply(key: String, value: String?) -> Bool {
+        let normalizedValue: String? = (value?.isEmpty == false) ? value : nil
+
+        lock.lock()
+        let current = snapshot[key]
+        if current == normalizedValue {
+            lock.unlock()
+            return false
+        }
+        if let normalizedValue {
+            snapshot[key] = normalizedValue
+        } else {
+            snapshot.removeValue(forKey: key)
+        }
+        lock.unlock()
+
+        #if canImport(Darwin)
+        if let normalizedValue {
+            setenv(key, normalizedValue, 1)
+        } else {
+            unsetenv(key)
+        }
+        #endif
+        return true
+    }
+}
+
 /// Thread-safe handle allowing callers on any actor to terminate a running child `Process`.
+/// Escalates from `SIGTERM` to `SIGKILL` after 2 seconds if the child ignores `SIGTERM`.
 public final class ProcessCancellationHandle: @unchecked Sendable {
     private let lock = NSLock()
     private var process: Process?
     private var cancelled = false
+    private var escalationScheduled = false
 
     public init() {}
 
     internal func attach(_ process: Process) {
         lock.lock()
         self.process = process
+        self.escalationScheduled = false
         let shouldTerminate = cancelled
         lock.unlock()
-        if shouldTerminate && process.isRunning {
-            process.terminate()
+        if shouldTerminate {
+            terminateWithEscalation(process)
         }
     }
 
     internal func detach() {
         lock.lock()
         process = nil
+        escalationScheduled = false
         lock.unlock()
     }
 
-    /// Sends `SIGTERM` to the attached child process (or immediately upon launch if not started yet).
+    /// Sends `SIGTERM` to the attached child process (or immediately upon launch if not started yet),
+    /// escalating to `SIGKILL` after 2 seconds if the process is still running.
     public func cancel() {
         lock.lock()
         cancelled = true
         let proc = process
         lock.unlock()
-        if let proc, proc.isRunning {
-            proc.terminate()
+        if let proc {
+            terminateWithEscalation(proc)
+        }
+    }
+
+    private func terminateWithEscalation(_ proc: Process) {
+        guard proc.isRunning else { return }
+        let targetPID = proc.processIdentifier
+        proc.terminate()
+
+        lock.lock()
+        let shouldSchedule = !escalationScheduled && (self.process === proc)
+        if shouldSchedule {
+            escalationScheduled = true
+        }
+        lock.unlock()
+
+        guard shouldSchedule, targetPID > 0 else { return }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let current = self.process
+            let running = (current?.processIdentifier == targetPID) && (current?.isRunning == true)
+            self.lock.unlock()
+
+            #if canImport(Darwin)
+            if running {
+                Darwin.kill(targetPID, SIGKILL)
+            }
+            #endif
         }
     }
 
@@ -49,6 +133,7 @@ public final class ProcessCancellationHandle: @unchecked Sendable {
 public struct ProcessCaptureResult: Sendable, Equatable {
     public let exitCode: Int32
     public let outputData: Data
+    public let stderrData: Data
     public let timedOut: Bool
     public let launchError: String?
 
@@ -56,10 +141,12 @@ public struct ProcessCaptureResult: Sendable, Equatable {
         exitCode: Int32,
         outputData: Data = Data(),
         timedOut: Bool = false,
-        launchError: String? = nil
+        launchError: String? = nil,
+        stderrData: Data = Data()
     ) {
         self.exitCode = exitCode
         self.outputData = outputData
+        self.stderrData = stderrData
         self.timedOut = timedOut
         self.launchError = launchError
     }
@@ -67,20 +154,30 @@ public struct ProcessCaptureResult: Sendable, Equatable {
     public var outputString: String {
         String(decoding: outputData, as: UTF8.self)
     }
+
+    public var stderrString: String {
+        String(decoding: stderrData, as: UTF8.self)
+    }
 }
 
 /// Deadlock-free, EOF-safe subprocess runner shared across `DiscCore` and `DiscTools`.
-/// Always drains stdout/stderr concurrently with child execution so outputs >64 KB never deadlock,
-/// clears `readabilityHandler` on EOF so dispatch threads never spin at 100% CPU, and buffers
-/// partial lines across arbitrary pipe read chunks.
+/// Uses non-blocking POSIX `poll()` + `read()` on dedicated reader threads (avoiding ObjC
+/// `NSFileHandleOperationException`, FD close races, and grandchild pipe hangs) and snapshots
+/// process environment safely without racing on C `environ`.
 public enum ProcessRunner {
-    /// Runs a child process and captures combined stdout + stderr concurrently without pipe deadlocks.
+    /// Returns a thread-safe snapshot of the current process environment.
+    public static func environmentSnapshot() -> [String: String] {
+        ProcessEnvironmentStore.shared.currentEnvironment()
+    }
+
+    /// Runs a child process and captures stdout (plus merged or separate stderr) concurrently without pipe deadlocks.
     public static func runCapture(
         executable: String,
         arguments: [String],
         extraEnvironment: [String: String] = [:],
         timeoutSeconds: TimeInterval? = nil,
-        cancellation: ProcessCancellationHandle? = nil
+        cancellation: ProcessCancellationHandle? = nil,
+        mergeStderr: Bool = true
     ) async -> ProcessCaptureResult {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
@@ -89,7 +186,8 @@ public enum ProcessRunner {
                     arguments: arguments,
                     extraEnvironment: extraEnvironment,
                     timeoutSeconds: timeoutSeconds,
-                    cancellation: cancellation
+                    cancellation: cancellation,
+                    mergeStderr: mergeStderr
                 )
                 continuation.resume(returning: result)
             }
@@ -101,20 +199,18 @@ public enum ProcessRunner {
         arguments: [String],
         extraEnvironment: [String: String],
         timeoutSeconds: TimeInterval?,
-        cancellation: ProcessCancellationHandle?
+        cancellation: ProcessCancellationHandle?,
+        mergeStderr: Bool
     ) -> ProcessCaptureResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
-        if !extraEnvironment.isEmpty {
-            var env = ProcessInfo.processInfo.environment
-            for (k, v) in extraEnvironment { env[k] = v }
-            process.environment = env
-        }
+        process.environment = mergedEnvironment(extraEnvironment)
 
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
+        let stdoutPipe = Pipe()
+        let stderrPipe: Pipe? = mergeStderr ? nil : Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe ?? stdoutPipe
 
         let exitSemaphore = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in
@@ -124,6 +220,12 @@ public enum ProcessRunner {
         do {
             try process.run()
         } catch {
+            try? stdoutPipe.fileHandleForWriting.close()
+            try? stdoutPipe.fileHandleForReading.close()
+            if let stderrPipe {
+                try? stderrPipe.fileHandleForWriting.close()
+                try? stderrPipe.fileHandleForReading.close()
+            }
             return ProcessCaptureResult(
                 exitCode: -1,
                 outputData: Data(),
@@ -132,57 +234,68 @@ public enum ProcessRunner {
             )
         }
 
-        // Close parent's write end immediately so EOF propagates cleanly once child exits.
-        try? pipe.fileHandleForWriting.close()
+        // Close parent's write ends immediately so EOF propagates cleanly once child exits.
+        try? stdoutPipe.fileHandleForWriting.close()
+        try? stderrPipe?.fileHandleForWriting.close()
         cancellation?.attach(process)
 
-        // Drain pipe concurrently BEFORE waiting for exit (prevents 64 KB pipe buffer deadlock).
+        // Drain pipe(s) concurrently BEFORE waiting for exit (prevents 64 KB pipe buffer deadlock).
         let outputBox = DataAccumulator()
+        let stderrBox = DataAccumulator()
+        let drainController = PipeDrainController()
         let readGroup = DispatchGroup()
+
+        let stdoutReader = stdoutPipe.fileHandleForReading
         readGroup.enter()
         DispatchQueue.global(qos: .utility).async {
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            outputBox.append(data)
+            drainPipeSafely(readHandle: stdoutReader, controller: drainController) { chunk in
+                outputBox.append(chunk)
+            }
             readGroup.leave()
         }
 
-        var didTimeout = false
-        if let timeoutSeconds {
-            let waitResult = exitSemaphore.wait(timeout: .now() + timeoutSeconds)
-            if waitResult == .timedOut {
-                didTimeout = true
-                if process.isRunning {
-                    process.terminate()
-                    if exitSemaphore.wait(timeout: .now() + 2.0) == .timedOut && process.isRunning {
-                        #if canImport(Darwin)
-                        kill(process.processIdentifier, SIGKILL)
-                        #endif
-                        _ = exitSemaphore.wait(timeout: .now() + 1.0)
-                    }
+        if let stderrPipe {
+            let stderrReader = stderrPipe.fileHandleForReading
+            readGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                drainPipeSafely(readHandle: stderrReader, controller: drainController) { chunk in
+                    stderrBox.append(chunk)
                 }
+                readGroup.leave()
             }
-        } else {
-            exitSemaphore.wait()
         }
 
+        let didTimeout = waitForExit(
+            process: process,
+            exitSemaphore: exitSemaphore,
+            timeoutSeconds: timeoutSeconds
+        )
         cancellation?.detach()
-        _ = readGroup.wait(timeout: .now() + 5.0)
-        try? pipe.fileHandleForReading.close()
+
+        let cancelled = cancellation?.isCancelled == true
+        drainController.markProcessFinished(graceSeconds: (didTimeout || cancelled) ? 0.15 : 0.5)
+        readGroup.wait()
+
+        let stillRunning = process.isRunning
+        let exitCode: Int32 = stillRunning ? -15 : process.terminationStatus
+        let effectiveTimedOut = didTimeout || stillRunning
 
         return ProcessCaptureResult(
-            exitCode: process.terminationStatus,
+            exitCode: exitCode,
             outputData: outputBox.snapshot(),
-            timedOut: didTimeout,
-            launchError: nil
+            timedOut: effectiveTimedOut,
+            launchError: nil,
+            stderrData: stderrBox.snapshot()
         )
     }
 
-    /// Runs a child process and streams complete `\n`/`\r`-delimited lines with proper chunk buffering
-    /// and immediate EOF handler cleanup (no 100% CPU spin on EOF).
+    /// Runs a child process and streams complete `\n`/`\r`-delimited lines on a single dedicated
+    /// POSIX read loop with optional watchdog timeout and cancellation escalation.
     public static func runStreaming(
         executable: String,
         arguments: [String],
         extraEnvironment: [String: String] = [:],
+        timeoutSeconds: TimeInterval? = nil,
         cancellation: ProcessCancellationHandle? = nil,
         onLine: @escaping @Sendable (String) -> Void
     ) async -> ProcessCaptureResult {
@@ -192,6 +305,7 @@ public enum ProcessRunner {
                     executable: executable,
                     arguments: arguments,
                     extraEnvironment: extraEnvironment,
+                    timeoutSeconds: timeoutSeconds,
                     cancellation: cancellation,
                     onLine: onLine
                 )
@@ -204,51 +318,29 @@ public enum ProcessRunner {
         executable: String,
         arguments: [String],
         extraEnvironment: [String: String],
+        timeoutSeconds: TimeInterval?,
         cancellation: ProcessCancellationHandle?,
         onLine: @escaping @Sendable (String) -> Void
     ) -> ProcessCaptureResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
-        if !extraEnvironment.isEmpty {
-            var env = ProcessInfo.processInfo.environment
-            for (k, v) in extraEnvironment { env[k] = v }
-            process.environment = env
-        }
+        process.environment = mergedEnvironment(extraEnvironment)
 
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
 
         let exitSemaphore = DispatchSemaphore(value: 0)
-        let eofSemaphore = DispatchSemaphore(value: 0)
-        let lineBuffer = StreamingLineBuffer()
-        let eofFlag = OnceFlag()
-
         process.terminationHandler = { _ in
             exitSemaphore.signal()
-        }
-
-        pipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                // Critical: clear handler immediately on EOF to prevent 100% CPU spin.
-                handle.readabilityHandler = nil
-                if eofFlag.markDone() {
-                    eofSemaphore.signal()
-                }
-                return
-            }
-            let lines = lineBuffer.appendAndExtractLines(data)
-            for line in lines {
-                onLine(line)
-            }
         }
 
         do {
             try process.run()
         } catch {
-            pipe.fileHandleForReading.readabilityHandler = nil
+            try? pipe.fileHandleForWriting.close()
+            try? pipe.fileHandleForReading.close()
             return ProcessCaptureResult(
                 exitCode: -1,
                 outputData: Data(),
@@ -260,32 +352,163 @@ public enum ProcessRunner {
         try? pipe.fileHandleForWriting.close()
         cancellation?.attach(process)
 
-        exitSemaphore.wait()
+        let lineBuffer = StreamingLineBuffer()
+        let drainController = PipeDrainController()
+        let readGroup = DispatchGroup()
+        let readHandle = pipe.fileHandleForReading
+
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            drainPipeSafely(readHandle: readHandle, controller: drainController) { chunk in
+                for line in lineBuffer.appendAndExtractLines(chunk) {
+                    onLine(line)
+                }
+            }
+            readGroup.leave()
+        }
+
+        let didTimeout = waitForExit(
+            process: process,
+            exitSemaphore: exitSemaphore,
+            timeoutSeconds: timeoutSeconds
+        )
         cancellation?.detach()
 
-        // Wait briefly for the readabilityHandler to observe EOF and flush remaining chunks.
-        _ = eofSemaphore.wait(timeout: .now() + 1.0)
-        pipe.fileHandleForReading.readabilityHandler = nil
+        let cancelled = cancellation?.isCancelled == true
+        drainController.markProcessFinished(graceSeconds: (didTimeout || cancelled) ? 0.15 : 0.5)
+        readGroup.wait()
 
-        // Drain any residual bytes buffered in the kernel pipe after handler removal.
-        let tailData = pipe.fileHandleForReading.readDataToEndOfFile()
-        if !tailData.isEmpty {
-            for line in lineBuffer.appendAndExtractLines(tailData) {
-                onLine(line)
-            }
-        }
         if let finalLine = lineBuffer.flushRemainder() {
             onLine(finalLine)
         }
 
-        try? pipe.fileHandleForReading.close()
+        let stillRunning = process.isRunning
+        let exitCode: Int32 = stillRunning ? -15 : process.terminationStatus
+        let effectiveTimedOut = didTimeout || stillRunning
 
         return ProcessCaptureResult(
-            exitCode: process.terminationStatus,
+            exitCode: exitCode,
             outputData: Data(),
-            timedOut: false,
+            timedOut: effectiveTimedOut,
             launchError: nil
         )
+    }
+
+    private static func mergedEnvironment(_ extraEnvironment: [String: String]) -> [String: String] {
+        var env = ProcessEnvironmentStore.shared.currentEnvironment()
+        for (key, value) in extraEnvironment {
+            env[key] = value
+        }
+        return env
+    }
+
+    private static func waitForExit(
+        process: Process,
+        exitSemaphore: DispatchSemaphore,
+        timeoutSeconds: TimeInterval?
+    ) -> Bool {
+        if let timeoutSeconds {
+            let waitResult = exitSemaphore.wait(timeout: .now() + timeoutSeconds)
+            if waitResult == .timedOut {
+                if process.isRunning {
+                    process.terminate()
+                    if exitSemaphore.wait(timeout: .now() + 2.0) == .timedOut && process.isRunning {
+                        #if canImport(Darwin)
+                        let pid = process.processIdentifier
+                        if pid > 0 {
+                            Darwin.kill(pid, SIGKILL)
+                        }
+                        #endif
+                        _ = exitSemaphore.wait(timeout: .now() + 1.0)
+                    }
+                }
+                return true
+            }
+            return false
+        } else {
+            exitSemaphore.wait()
+            return false
+        }
+    }
+
+    /// Reads from `readHandle` using POSIX `poll()` + `read()` and owns closing the read file
+    /// descriptor exclusively on the reader thread (eliminating ObjC exceptions, EBADF cross-thread
+    /// close races, and grandchild pipe hangs after timeout/cancellation).
+    private static func drainPipeSafely(
+        readHandle: FileHandle,
+        controller: PipeDrainController,
+        onChunk: (Data) -> Void
+    ) {
+        defer { try? readHandle.close() }
+
+        #if canImport(Darwin)
+        let fd = readHandle.fileDescriptor
+        guard fd >= 0 else { return }
+
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            if controller.hasExpired() {
+                return
+            }
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = Darwin.poll(&pfd, 1, 50)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                return
+            }
+            if ready == 0 {
+                if controller.hasExpired() {
+                    return
+                }
+                continue
+            }
+            if (pfd.revents & Int16(POLLNVAL)) != 0 {
+                return
+            }
+
+            // `poll()` reported readability or hangup on a single-reader pipe, so a single
+            // `Darwin.read` returns immediately with available bytes (> 0) or EOF (0).
+            let bytesRead = buffer.withUnsafeMutableBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return 0 }
+                return Darwin.read(fd, base, rawBuf.count)
+            }
+            if bytesRead > 0 {
+                onChunk(Data(bytes: buffer, count: bytesRead))
+            } else if bytesRead == 0 {
+                return
+            } else {
+                let err = errno
+                if err == EINTR { continue }
+                if (err == EAGAIN || err == EWOULDBLOCK) && (pfd.revents & Int16(POLLHUP | POLLERR)) == 0 {
+                    continue
+                }
+                return
+            }
+        }
+        #else
+        while let chunk = try? readHandle.read(upToCount: 16_384), !chunk.isEmpty {
+            onChunk(chunk)
+        }
+        #endif
+    }
+}
+
+private final class PipeDrainController: @unchecked Sendable {
+    private let lock = NSLock()
+    private var deadline: Date?
+
+    func markProcessFinished(graceSeconds: TimeInterval) {
+        lock.lock()
+        deadline = Date().addingTimeInterval(graceSeconds)
+        lock.unlock()
+    }
+
+    func hasExpired() -> Bool {
+        lock.lock()
+        let currentDeadline = deadline
+        lock.unlock()
+        guard let currentDeadline else { return false }
+        return Date() >= currentDeadline
     }
 }
 
@@ -304,19 +527,6 @@ private final class DataAccumulator: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return data
-    }
-}
-
-private final class OnceFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var done = false
-
-    func markDone() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        if done { return false }
-        done = true
-        return true
     }
 }
 

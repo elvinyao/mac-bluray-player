@@ -24,7 +24,7 @@ public enum DecryptionErrorAdvisor {
         let lower = rawError.lowercased()
 
         // 1. MakeMKV Beta Key / Evaluation expired
-        if lower.contains("evaluation period") || lower.contains("shareware functionality") || lower.contains("beta key") || lower.contains("5050") {
+        if lower.contains("evaluation period") || lower.contains("shareware functionality") || lower.contains("beta key") || lower.contains("msg:5050") || lower.contains("error 5050") {
             return ErrorAdvice(
                 title: "MakeMKV 授权或 Beta Key 已过期",
                 cause: "MakeMKV 免费 Beta Key 每 1–2 个月需要续期，过期后 libmmbd_new 会静默拒绝解密。",
@@ -35,8 +35,20 @@ public enum DecryptionErrorAdvisor {
             )
         }
 
-        // 2. macOS libaacs < 0.12.0 Darwin 16-byte CDB bug (MR !19)
-        if lower.contains("mmc failure") || aacsErrorCode == -5 {
+        // 2. macOS TCC Removable Volumes EPERM (must precede `isUHD` so UHD permission errors aren't masked)
+        if lower.contains("operation not permitted") || lower.contains("eperm") || lower.contains("permission denied") {
+            return ErrorAdvice(
+                title: "macOS 移动卷访问权限受限 (TCC)",
+                cause: "macOS 隐私保护阻止了应用读取 /Volumes/ 下的光盘卷或 /dev/rdisk 设备。",
+                steps: [
+                    "打开「系统设置 → 隐私与安全性 → 文件与文件夹」，为 MacBluRayPlayer 勾选「可移动宗卷」。",
+                    "如播放 DVD 原始设备仍报权限错误，请检查是否被系统自带 DVD Player.app 或其他翻录软件占用。"
+                ]
+            )
+        }
+
+        // 3. macOS libaacs < 0.12.0 Darwin 16-byte CDB bug (MR !19): BD_AACS_MMC_FAILED == -6
+        if lower.contains("mmc failure") || aacsErrorCode == -6 {
             return ErrorAdvice(
                 title: "光驱 AACS MMC 通信失败",
                 cause: "常见于旧版 libaacs (< 0.12.0) 的 macOS SCSI CDB 长度 bug，或光驱未启用 LibreDrive。",
@@ -47,8 +59,8 @@ public enum DecryptionErrorAdvisor {
             )
         }
 
-        // 3. 4K UHD / AACS 2.0 / Bus Encryption / Revoked Host Cert
-        if isUHD || lower.contains("aacs 2") || lower.contains("bus encryption") || lower.contains("host certificate") || lower.contains("revoked") || aacsErrorCode == -4 || aacsErrorCode == -6 {
+        // 4. 4K UHD / AACS 2.0 / Bus Encryption / Revoked Host Cert (BD_AACS_NO_CERT == -4, BD_AACS_CERT_REVOKED == -5)
+        if isUHD || lower.contains("aacs 2") || lower.contains("bus encryption") || lower.contains("host certificate") || lower.contains("revoked") || aacsErrorCode == -4 || aacsErrorCode == -5 {
             return ErrorAdvice(
                 title: "需要 MakeMKV (libmmbd_new) 与 LibreDrive 支持",
                 cause: "4K UHD (AACS 2.0/2.1) 及带总线加密 (Bus Encryption) / 高版本 MKB 的新日版蓝光无法仅靠 libaacs + KEYDB.cfg 解密。",
@@ -59,7 +71,7 @@ public enum DecryptionErrorAdvisor {
             )
         }
 
-        // 4. Missing VUK / Processing Key in KEYDB.cfg
+        // 5. Missing VUK / Processing Key in KEYDB.cfg (BD_AACS_NO_CONFIG == -2, BD_AACS_NO_PK == -3)
         if lower.contains("no valid processing key") || lower.contains("missing vuk") || lower.contains("aacs decryption failed") || aacsErrorCode == -2 || aacsErrorCode == -3 {
             return ErrorAdvice(
                 title: "缺少当前光盘的 AACS 解密密钥",
@@ -71,7 +83,7 @@ public enum DecryptionErrorAdvisor {
             )
         }
 
-        // 5. DVD RPC-2 region lock / Matshita firmware block
+        // 6. DVD RPC-2 region lock / Matshita firmware block
         if lower.contains("region code is mismatched") || lower.contains("rpc") || lower.contains("dvdcss") {
             return ErrorAdvice(
                 title: "DVD 硬件区码（RPC-2）拦截",
@@ -79,18 +91,6 @@ public enum DecryptionErrorAdvisor {
                 steps: [
                     "请检查光驱型号；Matshita/Panasonic 机芯遇到跨区 DVD 时无法通过 libdvdcss 暴力破解。",
                     "如确需长期播日版 2 区 DVD，可在系统或 MakeMKV 确认光驱剩余硬件区码修改次数，并建议在系统设置 → CD 与 DVD 中关闭自动启动 Apple DVD Player。"
-                ]
-            )
-        }
-
-        // 6. macOS TCC Removable Volumes EPERM
-        if lower.contains("operation not permitted") || lower.contains("eperm") || lower.contains("permission denied") {
-            return ErrorAdvice(
-                title: "macOS 移动卷访问权限受限 (TCC)",
-                cause: "macOS 隐私保护阻止了应用读取 /Volumes/ 下的光盘卷或 /dev/rdisk 设备。",
-                steps: [
-                    "打开「系统设置 → 隐私与安全性 → 文件与文件夹」，为 MacBluRayPlayer 勾选「可移动宗卷」。",
-                    "如播放 DVD 原始设备仍报权限错误，请检查是否被系统自带 DVD Player.app 或其他翻录软件占用。"
                 ]
             )
         }

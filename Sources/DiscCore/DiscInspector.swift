@@ -10,7 +10,8 @@ public enum PlaylistClassifier {
             return ([], false)
         }
 
-        // 1. Deduplicate playlists with identical ordered clip sequences (keeping lowest playlistID).
+        // 1. Deduplicate playlists with identical ordered clip sequences (including inTimeSeconds so
+        // equal-length episodes sharing a single .m2ts file never collide).
         var groupedBySignature: [String: [PlaylistTitle]] = [:]
         var signatureOrder: [String] = []
         for title in rawTitles.sorted(by: { $0.playlistID < $1.playlistID }) {
@@ -18,7 +19,9 @@ public enum PlaylistClassifier {
             if title.clips.isEmpty {
                 sig = "empty-\(title.playlistID)"
             } else {
-                sig = title.clips.map { "\($0.clipID):\(Int($0.durationSeconds.rounded()))" }.joined(separator: "|")
+                sig = title.clips.map { clip in
+                    "\(clip.clipID):\(Int(clip.inTimeSeconds.rounded())):\(Int(clip.durationSeconds.rounded()))"
+                }.joined(separator: "|")
             }
             if groupedBySignature[sig] == nil {
                 signatureOrder.append(sig)
@@ -68,22 +71,36 @@ public enum PlaylistClassifier {
             return (sortForDisplay(marked), true)
         }
 
-        // 3. Identify "Play All" super-playlists whose clip list contains >= 2 shorter playlists' clips.
+        // 3. Identify "Play All" super-playlists whose clip ranges cover >= 2 shorter constituent
+        // playlists whose clip-range sets are pairwise disjoint (prevents misclassifying
+        // seamless-branching Extended Cuts supersetting overlapping alternate cuts as Play All).
         var playAllIDs = Set<Int>()
         var episodeIDs = Set<Int>()
 
-        for candidate in uniqueTitles where candidate.clips.count >= 2 {
-            let candidateSet = Set(candidate.clips.map(\.clipID))
-            let constituentEpisodes = uniqueTitles.filter { other in
+        for candidate in uniqueTitles where !candidate.clips.isEmpty {
+            let constituentCandidates = uniqueTitles.filter { other in
                 other.playlistID != candidate.playlistID &&
                 !other.clips.isEmpty &&
-                other.clips.count < candidate.clips.count &&
+                (other.clips.count < candidate.clips.count || other.durationSeconds + 60 < candidate.durationSeconds) &&
                 other.durationSeconds >= 8 * 60 &&
-                Set(other.clips.map(\.clipID)).isSubset(of: candidateSet)
+                isClipRangeSubset(constituent: other, of: candidate)
+            }.sorted { lhs, rhs in
+                if lhs.durationSeconds != rhs.durationSeconds {
+                    return lhs.durationSeconds > rhs.durationSeconds
+                }
+                return lhs.playlistID < rhs.playlistID
             }
-            if constituentEpisodes.count >= 2 {
+
+            var disjointConstituents: [PlaylistTitle] = []
+            for ep in constituentCandidates {
+                if disjointConstituents.allSatisfy({ !playlistsOverlap($0, ep) }) {
+                    disjointConstituents.append(ep)
+                }
+            }
+
+            if disjointConstituents.count >= 2 {
                 playAllIDs.insert(candidate.playlistID)
-                for ep in constituentEpisodes {
+                for ep in disjointConstituents {
                     episodeIDs.insert(ep.playlistID)
                 }
             }
@@ -128,6 +145,52 @@ public enum PlaylistClassifier {
         }
 
         return (sortForDisplay(classified), false)
+    }
+
+    private static func clipEffectiveEnd(_ clip: PlaylistClip) -> Double {
+        if clip.outTimeSeconds > clip.inTimeSeconds {
+            return clip.outTimeSeconds
+        }
+        return clip.inTimeSeconds + max(0, clip.durationSeconds)
+    }
+
+    private static func isClipRangeSubset(constituent: PlaylistTitle, of candidate: PlaylistTitle) -> Bool {
+        for clip in constituent.clips {
+            let clipStart = clip.inTimeSeconds
+            let clipEnd = clipEffectiveEnd(clip)
+            let covered = candidate.clips.contains { cand in
+                guard cand.clipID == clip.clipID else { return false }
+                let candStart = cand.inTimeSeconds
+                let candEnd = clipEffectiveEnd(cand)
+                if clipEnd <= clipStart || candEnd <= candStart {
+                    return true
+                }
+                return candStart <= (clipStart + 1.0) && candEnd >= (clipEnd - 1.0)
+            }
+            if !covered {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func clipsOverlap(_ a: PlaylistClip, _ b: PlaylistClip) -> Bool {
+        guard a.clipID == b.clipID else { return false }
+        let aEnd = clipEffectiveEnd(a)
+        let bEnd = clipEffectiveEnd(b)
+        if aEnd <= a.inTimeSeconds || bEnd <= b.inTimeSeconds {
+            return true
+        }
+        return (a.inTimeSeconds + 0.5) < bEnd && (b.inTimeSeconds + 0.5) < aEnd
+    }
+
+    private static func playlistsOverlap(_ a: PlaylistTitle, _ b: PlaylistTitle) -> Bool {
+        for clipA in a.clips {
+            for clipB in b.clips where clipsOverlap(clipA, clipB) {
+                return true
+            }
+        }
+        return false
     }
 
     private static func sortForDisplay(_ titles: [PlaylistTitle]) -> [PlaylistTitle] {
@@ -189,6 +252,51 @@ public struct DiscInspector: Sendable {
         self.region = region
     }
 
+    /// Normalizes a direct `BDMV/` or `VIDEO_TS/` folder selection up to its parent disc root directory.
+    public static func normalizedDiscRootURL(for url: URL) -> URL {
+        let standardized = url.standardizedFileURL
+        let name = standardized.lastPathComponent.uppercased()
+        if name == "BDMV" || name == "VIDEO_TS" {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: standardized.path, isDirectory: &isDir), isDir.boolValue {
+                return standardized.deletingLastPathComponent()
+            }
+        }
+        return standardized
+    }
+
+    /// Inspects the leading sectors (up to 2 MB) of an `.iso` image to distinguish Blu-ray vs DVD-Video.
+    public static func detectISOMediaType(at isoURL: URL) -> MediaType {
+        guard let handle = try? FileHandle(forReadingFrom: isoURL),
+              let probeData = try? handle.read(upToCount: 2 * 1024 * 1024),
+              !probeData.isEmpty else {
+            return .unknown
+        }
+        try? handle.close()
+
+        let bdmvASCII = Data("BDMV".utf8)
+        let bdmvUTF16BE = Data([0x00, 0x42, 0x00, 0x44, 0x00, 0x4D, 0x00, 0x56])
+        let indx0300 = Data("INDX0300".utf8)
+        let videoTSASCII = Data("VIDEO_TS".utf8)
+        let videoTSUTF16BE = Data([
+            0x00, 0x56, 0x00, 0x49, 0x00, 0x44, 0x00, 0x45,
+            0x00, 0x4F, 0x00, 0x5F, 0x00, 0x54, 0x00, 0x53
+        ])
+        let dvdVMG = Data("DVDVIDEO-VMG".utf8)
+
+        let hasBDMV = probeData.range(of: bdmvASCII) != nil || probeData.range(of: bdmvUTF16BE) != nil
+        if hasBDMV {
+            return probeData.range(of: indx0300) != nil ? .uhdBluRay : .bluRay
+        }
+        let hasDVD = probeData.range(of: videoTSASCII) != nil
+            || probeData.range(of: videoTSUTF16BE) != nil
+            || probeData.range(of: dvdVMG) != nil
+        if hasDVD {
+            return .dvdVideo
+        }
+        return .unknown
+    }
+
     /// Inspects a disc mount point, BDMV/VIDEO_TS folder, or ISO image off the main thread.
     /// Applies `LIBAACS_PATH` / `LIBBDPLUS_PATH` safely on `@MainActor` before entering `Task.detached`.
     public func inspect(sourceURL: URL) async -> DiscInspectionResult {
@@ -201,20 +309,23 @@ public struct DiscInspector: Sendable {
     }
 
     private func inspectSync(sourceURL: URL) -> DiscInspectionResult {
-        let isISO = sourceURL.pathExtension.lowercased() == "iso"
-        let fallbackName = sourceURL.deletingPathExtension().lastPathComponent
-        let mediaType: MediaType = isISO ? .bluRay : OpticalDriveMonitor.classifyMedia(at: sourceURL)
+        let normalizedURL = Self.normalizedDiscRootURL(for: sourceURL)
+        let isISO = normalizedURL.pathExtension.lowercased() == "iso"
+        let fallbackName = normalizedURL.deletingPathExtension().lastPathComponent
+        let mediaType: MediaType = isISO
+            ? Self.detectISOMediaType(at: normalizedURL)
+            : OpticalDriveMonitor.classifyMedia(at: normalizedURL)
 
-        if !isISO && mediaType == .dvdVideo {
-            let discID = DiscBookmarkStore.computeFingerprint(for: sourceURL)
+        if mediaType == .dvdVideo {
+            let discID = DiscBookmarkStore.computeFingerprint(for: normalizedURL)
             let dvdTitle = PlaylistTitle(
                 playlistID: 0,
                 durationSeconds: 0,
                 category: .mainFeature,
-                videoSummary: "DVD-Video (VIDEO_TS)"
+                videoSummary: isISO ? "DVD-Video (ISO)" : "DVD-Video (VIDEO_TS)"
             )
             return DiscInspectionResult(
-                sourceURL: sourceURL,
+                sourceURL: normalizedURL,
                 mediaType: .dvdVideo,
                 metadata: DiscMetadata(title: fallbackName),
                 discID: discID,
@@ -225,24 +336,26 @@ public struct DiscInspector: Sendable {
 
         let bdmtMetadata = isISO
             ? DiscMetadata(title: fallbackName)
-            : BDMTParser().resolveMetadata(discRoot: sourceURL, fallbackVolumeLabel: fallbackName)
+            : BDMTParser().resolveMetadata(discRoot: normalizedURL, fallbackVolumeLabel: fallbackName)
 
-        guard let bd = bd_open(sourceURL.path, nil) else {
+        guard let bd = bd_open(normalizedURL.path, nil) else {
             return DiscInspectionResult(
-                sourceURL: sourceURL,
+                sourceURL: normalizedURL,
                 mediaType: mediaType,
                 metadata: bdmtMetadata,
-                discID: isISO ? nil : DiscBookmarkStore.computeFingerprint(for: sourceURL),
+                discID: DiscBookmarkStore.computeFingerprint(for: normalizedURL),
                 titles: [],
-                warningMessage: "libbluray could not open '\(sourceURL.lastPathComponent)'. Verify Removable Volumes permission or decryption setup."
+                warningMessage: "libbluray could not open '\(normalizedURL.lastPathComponent)'. Verify Removable Volumes permission or decryption setup."
             )
         }
         defer { bd_close(bd) }
 
-        // Configure software region (default Region A for Japan).
+        // Configure software region (default Region A for Japan) and Japanese menu language preference.
         bd_set_player_setting(bd, UInt32(BLURAY_PLAYER_SETTING_REGION_CODE.rawValue), region.libblurayMask)
+        bd_set_player_setting_str(bd, UInt32(BLURAY_PLAYER_SETTING_MENU_LANG.rawValue), "jpn")
 
         // Read disc-level encryption, AACS error code, and AACS disc ID.
+        var blurayDetected = true
         var aacsDetected = false
         var aacsHandled = true
         var aacsErrorCode: Int32?
@@ -253,6 +366,7 @@ public struct DiscInspector: Sendable {
 
         if let infoPtr = bd_get_disc_info(bd) {
             let info = infoPtr.pointee
+            blurayDetected = info.bluray_detected != 0
             aacsDetected = info.aacs_detected != 0
             aacsHandled = info.aacs_handled != 0
             if info.aacs_error_code != 0 {
@@ -266,6 +380,17 @@ public struct DiscInspector: Sendable {
             if discIDBytes.contains(where: { $0 != 0 }) {
                 aacsDiscIDHex = discIDBytes.map { String(format: "%02x", $0) }.joined()
             }
+        }
+
+        if isISO && !blurayDetected {
+            return DiscInspectionResult(
+                sourceURL: normalizedURL,
+                mediaType: mediaType == .unknown ? .dataDisc : mediaType,
+                metadata: bdmtMetadata,
+                discID: DiscBookmarkStore.computeFingerprint(for: normalizedURL),
+                titles: [],
+                warningMessage: "No Blu-ray BDMV structure found inside '\(normalizedURL.lastPathComponent)'."
+            )
         }
 
         // Merge libbluray bd_get_meta() if BDMTParser only had the fallback volume label.
@@ -290,9 +415,9 @@ public struct DiscInspector: Sendable {
             }
         }
 
-        // Enumerate playlists via TITLES_RELEVANT (filter duplicates/short junk at libbluray level,
-        // then run our clip-graph classifier).
-        let titleCount = bd_get_titles(bd, UInt8(TITLES_RELEVANT), 10)
+        // Enumerate all playlists >= 10s via TITLES_ALL so libbluray never drops Play All or
+        // ScreenPass playlists before PlaylistClassifier runs its clip-graph analysis.
+        let titleCount = bd_get_titles(bd, UInt8(TITLES_ALL), 10)
         var rawTitles: [PlaylistTitle] = []
         var anyUHD = mediaType == .uhdBluRay
 
@@ -322,10 +447,19 @@ public struct DiscInspector: Sendable {
                         let bytes = raw.prefix(while: { $0 != 0 })
                         return String(bytes: bytes, encoding: .ascii) ?? "\(cIdx)"
                     }
+                    let inTimeSeconds = Double(clip.in_time) / 90_000.0
+                    let outTimeSeconds = Double(clip.out_time) / 90_000.0
                     let clipDur = clip.out_time >= clip.in_time
                         ? Double(clip.out_time - clip.in_time) / 90_000.0
                         : 0
-                    clips.append(PlaylistClip(clipID: clipID, durationSeconds: clipDur))
+                    clips.append(
+                        PlaylistClip(
+                            clipID: clipID,
+                            durationSeconds: clipDur,
+                            inTimeSeconds: inTimeSeconds,
+                            outTimeSeconds: outTimeSeconds
+                        )
+                    )
 
                     // Prefer the longest clip with video streams (avoids short studio intros on seamless-branching discs).
                     if clip.video_stream_count > 0, clipDur > longestClipDuration {
@@ -411,7 +545,7 @@ public struct DiscInspector: Sendable {
         }
 
         let (classifiedTitles, screenPassSuspected) = PlaylistClassifier.classify(rawTitles)
-        let resolvedDiscID = aacsDiscIDHex ?? (isISO ? nil : DiscBookmarkStore.computeFingerprint(for: sourceURL))
+        let resolvedDiscID = aacsDiscIDHex ?? DiscBookmarkStore.computeFingerprint(for: normalizedURL)
 
         var warning: String?
         if aacsDetected && !aacsHandled {
@@ -424,7 +558,7 @@ public struct DiscInspector: Sendable {
         }
 
         return DiscInspectionResult(
-            sourceURL: sourceURL,
+            sourceURL: normalizedURL,
             mediaType: anyUHD ? .uhdBluRay : .bluRay,
             metadata: finalMetadata,
             discID: resolvedDiscID,

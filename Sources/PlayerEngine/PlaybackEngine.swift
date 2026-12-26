@@ -11,8 +11,11 @@ public enum DiscNavAction: String, Sendable, Equatable, CaseIterable {
     case select
     case menu
     case popup
-    case mouse
-    case mouseMove = "mouse_move"
+    case mouseClick = "mouse-click"
+    case mouseMove = "mouse-move"
+
+    /// Backwards-compatible alias for `mouseClick`.
+    public static let mouse: DiscNavAction = .mouseClick
 }
 
 /// Detected video transfer curve from `libmpv`'s `video-params/gamma`.
@@ -46,13 +49,46 @@ public protocol PlaybackEngine: AnyObject {
 
     func loadBluRayPlaylist(playlistID: Int, discPath: String) throws
     func loadBluRayMenu(discPath: String) throws
-    func loadDVD(discPath: String) throws
+    func loadDVD(discPath: String, titleID: Int?) throws
     func loadFile(url: URL) throws
     func sendDiscNav(_ action: DiscNavAction)
     func pause()
     func resume()
     func togglePause()
     func stop()
+}
+
+public extension PlaybackEngine {
+    func loadDVD(discPath: String) throws {
+        try loadDVD(discPath: discPath, titleID: nil)
+    }
+}
+
+/// Reason a stream ended in `libmpv` (`mpv_end_file_reason`), mapped to a Swift-native enum.
+public enum MPVEndFileReason: Sendable, Equatable {
+    case eof
+    case stop
+    case quit
+    case error
+    case redirect
+    case unknown
+
+    internal init(mpvReason: mpv_end_file_reason) {
+        switch mpvReason {
+        case MPV_END_FILE_REASON_EOF:
+            self = .eof
+        case MPV_END_FILE_REASON_STOP:
+            self = .stop
+        case MPV_END_FILE_REASON_QUIT:
+            self = .quit
+        case MPV_END_FILE_REASON_ERROR:
+            self = .error
+        case MPV_END_FILE_REASON_REDIRECT:
+            self = .redirect
+        default:
+            self = .unknown
+        }
+    }
 }
 
 /// Pure, unit-testable `libmpv` configuration helpers encoding verified macOS Apple Silicon rules.
@@ -78,18 +114,28 @@ public enum MPVPlaybackConfigBuilder {
         "bd://menu"
     }
 
-    /// Preferred DVD target paired with `dvd-device`.
-    public static func dvdTarget() -> String {
-        "dvd://"
+    /// Preferred DVD target paired with `dvd-device`, addressing a specific 1-based title when provided.
+    public static func dvdTarget(titleID: Int? = nil) -> String {
+        if let titleID, titleID > 0 {
+            return "dvd://\(titleID)"
+        }
+        return "dvd://"
+    }
+
+    /// Maps `BluRayRegion` to `mpv`'s `--bluray-region=<auto|a|b|c>` option value.
+    public static func bluRayRegionOptionValue(for region: BluRayRegion) -> String {
+        region.rawValue.lowercased()
     }
 
     /// macOS `VideoToolbox` zero-copy has no hardware deinterlacer and silently skips `bwdif`/`IVTC`.
-    /// Automatically fall back to `videotoolbox-copy` whenever interlaced frames or deinterlace/IVTC are active.
+    /// Stay on zero-copy `videotoolbox` for progressive video in `.off` / `.auto` mode (e.g. 4K UHD),
+    /// and switch to `videotoolbox-copy` only when interlaced frames are detected or an explicit
+    /// software filter (`bob60p` / `ivtc24p`) is requested.
     public static func resolvedHardwareDecoder(
         isInterlaced: Bool,
         deinterlaceMode: DeinterlaceMode
     ) -> String {
-        if isInterlaced || deinterlaceMode != .off {
+        if isInterlaced || deinterlaceMode == .bob60p || deinterlaceMode == .ivtc24p {
             return "videotoolbox-copy"
         }
         return "videotoolbox"
@@ -112,9 +158,19 @@ public enum MPVPlaybackConfigBuilder {
     }
 
     /// Returns whether `--target-colorspace-hint` should be enabled.
-    /// Must stay OFF for SDR content to avoid MoltenVK `kCGColorSpaceITUR_709` 2.4 gamma shadow crush.
-    public static func shouldEnableTargetColorspaceHint(isHDRTransfer: Bool) -> Bool {
-        isHDRTransfer
+    /// Must stay OFF for SDR content (and whenever the active renderer does not support native Metal EDR,
+    /// e.g. SDR `vo=libmpv` OpenGL) to avoid un-tonemapped HDR output or 2.4 gamma shadow crush.
+    public static func shouldEnableTargetColorspaceHint(
+        isHDRTransfer: Bool,
+        supportsNativeMetalEDR: Bool = true
+    ) -> Bool {
+        isHDRTransfer && supportsNativeMetalEDR
+    }
+
+    /// Clears queued resume bookmarks only on playback error or natural EOF,
+    /// never on `MPV_END_FILE_REASON_STOP` / `MPV_END_FILE_REASON_REDIRECT` emitted by `loadfile ... replace`.
+    public static func shouldClearPendingResume(for reason: MPVEndFileReason) -> Bool {
+        reason == .error || reason == .eof
     }
 
     /// Clamps HDR PGS/ASS subtitle peak luminance (nits) to a safe Apple XDR range (10...1000).

@@ -55,23 +55,43 @@ public struct DecryptionBridge: Sendable, Equatable {
         }
     }
 
+    /// Appends `.dylib` when omitted so callers can inspect the real Mach-O file on disk.
+    public static func dylibFilePath(for path: String) -> String {
+        path.lowercased().hasSuffix(".dylib") ? path : "\(path).dylib"
+    }
+
+    /// Verifies that an existing external dylib contains a native `arm64` Mach-O slice.
+    /// Returns `true` when the file does not exist on disk (preserving normal missing-library handling),
+    /// and `false` when the file exists but is unreadable/corrupt or lacks an `arm64` slice.
+    public static func isArm64CompatibleIfPresent(atPath path: String) -> Bool {
+        let filePath = dylibFilePath(for: path)
+        guard FileManager.default.fileExists(atPath: filePath) else {
+            return true
+        }
+        return MachOInspector.architectures(atPath: filePath).contains(.arm64)
+    }
+
+    /// Returns `true` if all configured external libraries that exist on disk include an `arm64` slice.
+    public func validateArm64() -> Bool {
+        let env = resolvedEnvironment()
+        if let aacs = env.libaacsPath, !Self.isArm64CompatibleIfPresent(atPath: aacs) {
+            return false
+        }
+        if let bdplus = env.libbdplusPath, !Self.isArm64CompatibleIfPresent(atPath: bdplus) {
+            return false
+        }
+        return true
+    }
+
     /// Applies `LIBAACS_PATH` and `LIBBDPLUS_PATH` to the current process environment.
-    /// Restricted to `@MainActor` because POSIX `setenv`/`unsetenv` is not thread-safe.
+    /// Restricted to `@MainActor` because POSIX `setenv`/`unsetenv` is not thread-safe,
+    /// caches applied values to avoid redundant mutations, and rejects existing non-`arm64` dylibs.
     @MainActor
     public func applyToProcess() {
         let env = resolvedEnvironment()
-        Self.setOrUnset(key: "LIBAACS_PATH", value: env.libaacsPath)
-        Self.setOrUnset(key: "LIBBDPLUS_PATH", value: env.libbdplusPath)
-    }
-
-    @MainActor
-    private static func setOrUnset(key: String, value: String?) {
-        #if canImport(Darwin)
-        if let value, !value.isEmpty {
-            setenv(key, value, 1)
-        } else {
-            unsetenv(key)
-        }
-        #endif
+        let safeAACS = env.libaacsPath.flatMap { Self.isArm64CompatibleIfPresent(atPath: $0) ? $0 : nil }
+        let safeBDPlus = env.libbdplusPath.flatMap { Self.isArm64CompatibleIfPresent(atPath: $0) ? $0 : nil }
+        ProcessEnvironmentStore.shared.apply(key: "LIBAACS_PATH", value: safeAACS)
+        ProcessEnvironmentStore.shared.apply(key: "LIBBDPLUS_PATH", value: safeBDPlus)
     }
 }

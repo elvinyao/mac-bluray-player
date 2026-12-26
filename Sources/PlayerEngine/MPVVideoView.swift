@@ -1,5 +1,6 @@
 import AppKit
 import CLibMPV
+import Foundation
 import OpenGL.GL3
 import QuartzCore
 import SwiftUI
@@ -36,7 +37,10 @@ public struct MPVVideoView: NSViewRepresentable {
 public final class MPVVideoContainerView: NSView {
     public var onDropExternalSubtitle: ((URL) -> Void)?
     private let glLayer = MPVOpenGLLayer()
+    private let viewID = UUID()
     private weak var attachedEngine: MPVEngine?
+    private var attachedHandle: OpaquePointer?
+    private var attachedGeneration: UInt64 = 0
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -57,9 +61,13 @@ public final class MPVVideoContainerView: NSView {
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if let scale = window?.backingScaleFactor {
-            glLayer.contentsScale = scale
-        }
+        glLayer.contentsScale = window?.backingScaleFactor ?? 1.0
+        glLayer.setNeedsDisplay()
+    }
+
+    public override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        glLayer.contentsScale = window?.backingScaleFactor ?? 1.0
         glLayer.setNeedsDisplay()
     }
 
@@ -79,14 +87,14 @@ public final class MPVVideoContainerView: NSView {
 
     public override func mouseMoved(with event: NSEvent) {
         super.mouseMoved(with: event)
-        guard let engine = attachedEngine, engine.mode == .menu else { return }
+        guard let engine = attachedEngine, engine.isDiscMenuActive || engine.mode == .menu else { return }
         let pt = convertToMPVPixels(event.locationInWindow)
         engine.handleMenuMouseMove(x: pt.x, y: pt.y)
     }
 
     public override func mouseDown(with event: NSEvent) {
         super.mouseDown(with: event)
-        guard let engine = attachedEngine, engine.mode == .menu else { return }
+        guard let engine = attachedEngine, engine.isDiscMenuActive || engine.mode == .menu else { return }
         let pt = convertToMPVPixels(event.locationInWindow)
         engine.handleMenuMouseClick(x: pt.x, y: pt.y)
     }
@@ -102,19 +110,40 @@ public final class MPVVideoContainerView: NSView {
 
     @MainActor
     public func attach(engine: MPVEngine) {
-        guard let handle = engine.rawHandle else { return }
-        if attachedEngine !== engine || !glLayer.isAttached(to: handle) {
-            attachedEngine = engine
-            engine.onBeforeShutdown = { [weak glLayer] in
-                glLayer?.detach()
+        guard let handle = engine.rawHandle else {
+            if attachedHandle != nil {
+                detach()
             }
-            glLayer.attach(mpvHandle: handle)
+            return
         }
+        let generation = engine.handleGeneration
+        // Fast path on @MainActor: avoid touching glLayer.renderLock during 60Hz SwiftUI updates.
+        if attachedEngine === engine && attachedHandle == handle && attachedGeneration == generation {
+            return
+        }
+
+        if let previousEngine = attachedEngine, previousEngine !== engine {
+            previousEngine.unregisterRenderView(id: viewID)
+        }
+
+        attachedEngine = engine
+        attachedHandle = handle
+        attachedGeneration = generation
+
+        let layer = glLayer
+        engine.registerRenderView(id: viewID) { [weak layer] in
+            layer?.detach()
+        }
+        glLayer.attach(mpvHandle: handle)
     }
 
+    @MainActor
     public func detach() {
         glLayer.detach()
+        attachedEngine?.unregisterRenderView(id: viewID)
         attachedEngine = nil
+        attachedHandle = nil
+        attachedGeneration = 0
     }
 
     // MARK: - Drag and Drop for External Subtitles
@@ -188,6 +217,7 @@ private final class RenderUpdateBox: @unchecked Sendable {
 private final class MPVOpenGLLayer: CAOpenGLLayer {
     private var mpvHandle: OpaquePointer?
     private var renderContext: OpaquePointer?
+    private var renderContextFailed = false
     private var activeCGLContext: CGLContextObj?
     private var updateBoxPointer: UnsafeMutableRawPointer?
     private let renderLock = NSLock()
@@ -211,24 +241,34 @@ private final class MPVOpenGLLayer: CAOpenGLLayer {
         detach()
     }
 
-    func isAttached(to handle: OpaquePointer) -> Bool {
-        renderLock.lock()
-        defer { renderLock.unlock() }
-        return mpvHandle == handle
+    /// Retains and swaps `activeCGLContext`. Must be called with `renderLock` held.
+    private func setActiveCGLContextLocked(_ newCtx: CGLContextObj?) {
+        if activeCGLContext == newCtx { return }
+        if let oldCtx = activeCGLContext {
+            CGLReleaseContext(oldCtx)
+        }
+        if let newCtx {
+            _ = CGLRetainContext(newCtx)
+        }
+        activeCGLContext = newCtx
     }
 
     func attach(mpvHandle: OpaquePointer) {
         renderLock.lock()
-        if self.mpvHandle == mpvHandle {
+        if self.mpvHandle == mpvHandle && !renderContextFailed {
             renderLock.unlock()
             return
         }
+        let needsDetach = self.mpvHandle != nil || self.renderContext != nil
         renderLock.unlock()
 
-        detach()
+        if needsDetach {
+            detach()
+        }
 
         renderLock.lock()
         self.mpvHandle = mpvHandle
+        self.renderContextFailed = false
         renderLock.unlock()
 
         DispatchQueue.main.async { [weak self] in
@@ -238,16 +278,24 @@ private final class MPVOpenGLLayer: CAOpenGLLayer {
 
     func detach(releasingCGLContext explicitCGL: CGLContextObj? = nil) {
         renderLock.lock()
-        let cglCtx = explicitCGL ?? activeCGLContext
+        let rawCGL = explicitCGL ?? activeCGLContext
+        let retainedCGL: CGLContextObj?
+        if let rawCGL {
+            retainedCGL = CGLRetainContext(rawCGL)
+        } else {
+            retainedCGL = nil
+        }
         renderLock.unlock()
 
-        if let cglCtx {
+        if let cglCtx = retainedCGL {
             CGLLockContext(cglCtx)
             CGLSetCurrentContext(cglCtx)
         }
         defer {
-            if let cglCtx {
+            if let cglCtx = retainedCGL {
+                CGLSetCurrentContext(nil)
                 CGLUnlockContext(cglCtx)
+                CGLReleaseContext(cglCtx)
             }
         }
 
@@ -255,10 +303,15 @@ private final class MPVOpenGLLayer: CAOpenGLLayer {
         let ctxToFree = renderContext
         let boxPtr = updateBoxPointer
         renderContext = nil
+        renderContextFailed = false
         mpvHandle = nil
         updateBoxPointer = nil
-        if let explicitCGL, activeCGLContext == explicitCGL {
-            activeCGLContext = nil
+        if let explicitCGL {
+            if activeCGLContext == explicitCGL {
+                setActiveCGLContextLocked(nil)
+            }
+        } else {
+            setActiveCGLContextLocked(nil)
         }
 
         if let ctxToFree {
@@ -300,7 +353,7 @@ private final class MPVOpenGLLayer: CAOpenGLLayer {
     override func copyCGLContext(forPixelFormat pf: CGLPixelFormatObj) -> CGLContextObj {
         let ctx = super.copyCGLContext(forPixelFormat: pf)
         renderLock.lock()
-        activeCGLContext = ctx
+        setActiveCGLContextLocked(ctx)
         renderLock.unlock()
         return ctx
     }
@@ -323,9 +376,12 @@ private final class MPVOpenGLLayer: CAOpenGLLayer {
         renderLock.lock()
         defer { renderLock.unlock() }
 
-        activeCGLContext = ctx
-        if renderContext == nil, let handle = mpvHandle {
+        setActiveCGLContextLocked(ctx)
+        if renderContext == nil, !renderContextFailed, let handle = mpvHandle {
             renderContext = createRenderContextLocked(mpvHandle: handle)
+            if renderContext == nil {
+                renderContextFailed = true
+            }
         }
 
         guard let rCtx = renderContext else {
@@ -335,7 +391,6 @@ private final class MPVOpenGLLayer: CAOpenGLLayer {
             return
         }
 
-        // Satisfy MPV_RENDER_PARAM_ADVANCED_CONTROL contract before rendering each frame.
         _ = mpv_render_context_update(rCtx)
 
         var fbo: GLint = 0
@@ -369,26 +424,25 @@ private final class MPVOpenGLLayer: CAOpenGLLayer {
     }
 
     /// Must be called with `renderLock` and `CGLLockContext` held.
+    /// Deliberately omits `MPV_RENDER_PARAM_ADVANCED_CONTROL` (defaults to `0`) so `vo_libmpv`
+    /// never blocks waiting for MainActor-dispatched `mpv_render_context_update()` calls
+    /// (e.g. when a window is minimized/occluded or during concurrent libmpv operations).
     private func createRenderContextLocked(mpvHandle: OpaquePointer) -> OpaquePointer? {
         var apiType = Array(MPV_RENDER_API_TYPE_OPENGL.utf8CString)
         var glInitParams = mpv_opengl_init_params(
             get_proc_address: mpvGetOpenGLProcAddress,
             get_proc_address_ctx: nil
         )
-        var advancedControl: CInt = 1
         var createdContext: OpaquePointer?
 
         let status: CInt = apiType.withUnsafeMutableBufferPointer { apiBuf in
             withUnsafeMutablePointer(to: &glInitParams) { initPtr in
-                withUnsafeMutablePointer(to: &advancedControl) { advPtr in
-                    var params: [mpv_render_param] = [
-                        mpv_render_param(type: MPV_RENDER_PARAM_API_TYPE, data: apiBuf.baseAddress),
-                        mpv_render_param(type: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, data: initPtr),
-                        mpv_render_param(type: MPV_RENDER_PARAM_ADVANCED_CONTROL, data: advPtr),
-                        mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil)
-                    ]
-                    return mpv_render_context_create(&createdContext, mpvHandle, &params)
-                }
+                var params: [mpv_render_param] = [
+                    mpv_render_param(type: MPV_RENDER_PARAM_API_TYPE, data: apiBuf.baseAddress),
+                    mpv_render_param(type: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, data: initPtr),
+                    mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil)
+                ]
+                return mpv_render_context_create(&createdContext, mpvHandle, &params)
             }
         }
 
