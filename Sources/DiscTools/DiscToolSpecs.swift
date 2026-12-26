@@ -1,3 +1,6 @@
+#if canImport(Darwin)
+import Darwin
+#endif
 import DiscCore
 import Foundation
 
@@ -128,8 +131,8 @@ public enum UDFMasteringSpec {
 
     /// Recursively removes `.DS_Store`, `._*` AppleDouble files, `.Spotlight-V100`, `.fseventsd`,
     /// and `.Trashes` throughout a staged UDF 2.50 tree. Returns the number of removed items.
-    /// Note: Uses `contentsOfDirectory(atPath:)` (POSIX `readdir`) rather than `enumerator(at: URL)`
-    /// because macOS `CFURLEnumerator` hides `._*` AppleDouble entries by default.
+    /// Note: Uses POSIX `opendir`/`readdir`/`unlink` directly because macOS Foundation's
+    /// `FileManager` directory enumerators can hide `._*` AppleDouble entries.
     @discardableResult
     public static func stripMetadataArtifacts(in directory: URL) -> Int {
         let fm = FileManager.default
@@ -138,6 +141,47 @@ public enum UDFMasteringSpec {
         var removedCount = 0
 
         while let currentDir = stack.popLast() {
+            #if canImport(Darwin)
+            guard let dir = opendir(currentDir.path) else { continue }
+            defer { closedir(dir) }
+
+            while let entry = readdir(dir) {
+                var dName = entry.pointee.d_name
+                let name = withUnsafePointer(to: &dName) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: dName)) {
+                        String(cString: $0)
+                    }
+                }
+                if name == "." || name == ".." { continue }
+
+                let itemURL = currentDir.appendingPathComponent(name)
+                let dType = Int32(entry.pointee.d_type)
+                let isDirectory: Bool
+                if dType == Int32(DT_DIR) {
+                    isDirectory = true
+                } else if dType == Int32(DT_UNKNOWN) {
+                    var st = stat()
+                    isDirectory = (lstat(itemURL.path, &st) == 0) && ((st.st_mode & S_IFMT) == S_IFDIR)
+                } else {
+                    isDirectory = false
+                }
+
+                if forbiddenSet.contains(name) || name.hasPrefix("._") {
+                    if isDirectory {
+                        if (try? fm.removeItem(at: itemURL)) != nil {
+                            removedCount += 1
+                        }
+                    } else if unlink(itemURL.path) == 0 || (try? fm.removeItem(at: itemURL)) != nil {
+                        removedCount += 1
+                    }
+                    continue
+                }
+
+                if isDirectory {
+                    stack.append(itemURL)
+                }
+            }
+            #else
             guard let entries = try? fm.contentsOfDirectory(atPath: currentDir.path) else {
                 continue
             }
@@ -151,13 +195,13 @@ public enum UDFMasteringSpec {
                 }
                 var isDir: ObjCBool = false
                 if fm.fileExists(atPath: itemURL.path, isDirectory: &isDir), isDir.boolValue {
-                    // Avoid traversing symbolic links into external directories.
                     let attrs = try? fm.attributesOfItem(atPath: itemURL.path)
                     if (attrs?[.type] as? FileAttributeType) == .typeDirectory {
                         stack.append(itemURL)
                     }
                 }
             }
+            #endif
         }
         return removedCount
     }
