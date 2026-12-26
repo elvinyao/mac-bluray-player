@@ -392,12 +392,14 @@ if [[ "${CODESIGN_IDENTITY}" != "-" ]]; then
 fi
 
 echo "==> Performing bottom-up codesign (identity: ${CODESIGN_IDENTITY}):"
-while IFS= read -r -d '' macho_bin; do
-  codesign "${CODESIGN_LIB_FLAGS[@]}" "${macho_bin}"
-done < <(python3 - "${FRAMEWORKS_DIR}" <<'PY'
+python3 - "${FRAMEWORKS_DIR}" "${CODESIGN_LIB_FLAGS[@]}" <<'PY'
 import os
 import struct
+import subprocess
 import sys
+
+frameworks_dir = sys.argv[1]
+codesign_flags = sys.argv[2:]
 
 MACHO_DIRECT_MAGICS = {
     b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",
@@ -405,6 +407,7 @@ MACHO_DIRECT_MAGICS = {
     b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca",
 }
 MACHO_FAT32_MAGICS = {b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
+
 
 def is_macho(path):
     if os.path.islink(path) or not os.path.isfile(path):
@@ -423,17 +426,19 @@ def is_macho(path):
     except OSError:
         return False
 
+
 found = []
-for root, _, files in os.walk(sys.argv[1]):
+for root, _, files in os.walk(frameworks_dir):
     for name in sorted(files):
         p = os.path.join(root, name)
         if is_macho(p):
             found.append(p)
 
 for p in sorted(found):
-    sys.stdout.buffer.write(p.encode("utf-8") + b"\0")
+    subprocess.run(["codesign", *codesign_flags, p], check=True)
+
+print(f"    Signed {len(found)} Mach-O binaries in Contents/Frameworks/.")
 PY
-)
 
 codesign "${CODESIGN_APP_FLAGS[@]}" "${EXECUTABLE_DST}"
 codesign "${CODESIGN_APP_FLAGS[@]}" "${APP_DIR}"
