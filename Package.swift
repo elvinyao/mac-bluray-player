@@ -30,7 +30,11 @@ let nativeSwiftSettings: [SwiftSetting] = [
     .unsafeFlags(["-Xcc", "-I\(nativeIncludePath)"])
 ]
 
-let nativeLinkerSettings: [LinkerSetting] = [
+let nativeLibLinkerSettings: [LinkerSetting] = [
+    .unsafeFlags(["-L\(nativeLibPath)"])
+]
+
+let nativeFinalLinkerSettings: [LinkerSetting] = [
     .unsafeFlags([
         "-L\(nativeLibPath)",
         "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
@@ -69,7 +73,7 @@ let package = Package(
                 "CLibMPV"
             ],
             swiftSettings: nativeSwiftSettings,
-            linkerSettings: nativeLinkerSettings + [
+            linkerSettings: nativeLibLinkerSettings + [
                 .linkedFramework("DiskArbitration")
             ]
         ),
@@ -82,7 +86,7 @@ let package = Package(
             swiftSettings: nativeSwiftSettings + [
                 .unsafeFlags(["-Xcc", "-DGL_SILENCE_DEPRECATION"])
             ],
-            linkerSettings: nativeLinkerSettings + [
+            linkerSettings: nativeLibLinkerSettings + [
                 .linkedFramework("OpenGL"),
                 .linkedFramework("IOKit"),
                 .linkedFramework("MediaPlayer")
@@ -105,7 +109,7 @@ let package = Package(
                 "Resources/Info.plist"
             ],
             swiftSettings: nativeSwiftSettings,
-            linkerSettings: nativeLinkerSettings
+            linkerSettings: nativeFinalLinkerSettings
         ),
         .testTarget(
             name: "DiscCoreTests",
@@ -115,7 +119,7 @@ let package = Package(
                 "DiscTools"
             ],
             swiftSettings: nativeSwiftSettings,
-            linkerSettings: nativeLinkerSettings
+            linkerSettings: nativeFinalLinkerSettings
         )
     ]
 )

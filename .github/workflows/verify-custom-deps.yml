@@ -1,0 +1,83 @@
+name: Verify Custom Deps (libdvdnav & BD-J)
+
+on:
+  workflow_dispatch:
+    inputs:
+      with_bdj:
+        description: "Also compile libbluray with arm64 JDK 17 + ant for BD-J JAR menus"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: custom-deps-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-custom-deps-app:
+    name: Custom libmpv + Standalone .app (macOS 15 arm64)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up arm64 JDK 17 LTS (when BD-J enabled)
+        if: ${{ inputs.with_bdj }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Cache Homebrew downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: brew-custom-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-deps.sh') }}
+          restore-keys: |
+            brew-custom-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Build custom libmpv (with libdvdnav)
+        run: |
+          chmod +x scripts/build-deps.sh scripts/build-app.sh
+          if [[ "${{ inputs.with_bdj }}" == "true" ]]; then
+            ./scripts/build-deps.sh --with-bdj
+          else
+            ./scripts/build-deps.sh
+          fi
+
+      - name: Run unit tests against custom build/deps
+        env:
+          MAC_BLURAY_DEPS_PREFIX: ${{ github.workspace }}/build/deps
+        run: |
+          swift test --verbose
+
+      - name: Assemble standalone Release .app bundle
+        env:
+          MAC_BLURAY_DEPS_PREFIX: ${{ github.workspace }}/build/deps
+        run: |
+          ./scripts/build-app.sh --release
+
+      - name: Verify libdvdnav linkage and optional BD-J JARs
+        run: |
+          MPV_DYLIB="build/MacBluRayPlayer.app/Contents/Frameworks/libmpv.2.dylib"
+          test -f "${MPV_DYLIB}"
+          echo "==> Checking libdvdnav linkage in bundled libmpv:"
+          otool -L "${MPV_DYLIB}" | grep -i dvdnav
+          if [[ "${{ inputs.with_bdj }}" == "true" ]]; then
+            echo "==> Checking bundled BD-J JARs:"
+            ls -la build/MacBluRayPlayer.app/Contents/Resources/java/
+            compgen -G "build/MacBluRayPlayer.app/Contents/Resources/java/libbluray-j2se-*.jar" > /dev/null
+            compgen -G "build/MacBluRayPlayer.app/Contents/Resources/java/libbluray-awt-j2se-*.jar" > /dev/null
+          fi
+
+      - name: Package .app bundle zip
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent build/MacBluRayPlayer.app build/MacBluRayPlayer-arm64.zip
+
+      - name: Upload standalone Release .app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MacBluRayPlayer-arm64-custom-deps
+          path: build/MacBluRayPlayer-arm64.zip
+          retention-days: 14
