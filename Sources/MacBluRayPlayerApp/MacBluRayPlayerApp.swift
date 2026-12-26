@@ -21,10 +21,11 @@ struct MacBluRayPlayerApp: App {
             MainContentView(viewModel: viewModel)
                 .frame(minWidth: 960, minHeight: 600)
                 .onAppear {
-                    appDelegate.onWillTerminate = { [weak viewModel] in
-                        viewModel?.shutdown()
+                    let targetViewModel = viewModel
+                    appDelegate.onWillTerminate = { [weak targetViewModel] in
+                        targetViewModel?.shutdown()
                     }
-                    viewModel.start()
+                    targetViewModel.start()
                 }
                 .alert(
                     "提示",
