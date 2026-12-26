@@ -151,7 +151,7 @@ public final class OpticalDriveMonitor: ObservableObject {
         do {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 box.install(continuation: continuation)
-                queue.async {
+                queue.async { [box] in
                     guard let tempSession = DASessionCreate(kCFAllocatorDefault) else {
                         box.complete(
                             .failure(
@@ -177,7 +177,7 @@ public final class OpticalDriveMonitor: ObservableObject {
                         return
                     }
 
-                    let timeoutItem = DispatchWorkItem { [weak box] in
+                    let timeoutItem = DispatchWorkItem { [weak box = box] in
                         box?.complete(
                             .failure(
                                 NSError(
