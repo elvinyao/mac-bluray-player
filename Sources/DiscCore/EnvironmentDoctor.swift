@@ -612,6 +612,20 @@ public struct EnvironmentDoctor: Sendable {
         let libaacsOK = items.first(where: { $0.id == "libaacs" })?.severity == .ok
         let dvdcssOK = items.first(where: { $0.id == "libdvdcss" })?.severity == .ok
 
+        let makeMKVUnhealthyReason: String? = {
+            guard makeMKVLibOK, let probe = makeMKVProbe, !probe.isHealthy else { return nil }
+            if probe.isEvaluationExpired {
+                return "MakeMKV 授权 / Beta Key 已过期"
+            }
+            if probe.isVersionTooOld {
+                return "MakeMKV 版本过旧，请更新"
+            }
+            if probe.timedOut {
+                return "MakeMKV 探测超时，请重试"
+            }
+            return "MakeMKV 探测异常（见下方详情）"
+        }()
+
         // 1. 1080p Commercial Blu-ray
         let bd1080: CapabilityReadiness
         if makeMKVActiveOK {
@@ -619,7 +633,12 @@ public struct EnvironmentDoctor: Sendable {
         } else if libaacsOK && keyDB.hasUsableKeys {
             bd1080 = CapabilityReadiness(id: "cap-bd", title: "1080p 商业蓝光", severity: .warning, statusText: "仅 AACS 1.x (KEYDB)")
         } else {
-            bd1080 = CapabilityReadiness(id: "cap-bd", title: "1080p 商业蓝光", severity: .error, statusText: "需配置 MakeMKV 或 KEYDB")
+            bd1080 = CapabilityReadiness(
+                id: "cap-bd",
+                title: "1080p 商业蓝光",
+                severity: .error,
+                statusText: makeMKVUnhealthyReason ?? "需配置 MakeMKV 或 KEYDB"
+            )
         }
 
         // 2. 4K UHD Blu-ray
@@ -635,7 +654,12 @@ public struct EnvironmentDoctor: Sendable {
                 uhd = CapabilityReadiness(id: "cap-uhd", title: "4K UHD 蓝光", severity: .warning, statusText: "待插盘验证 LibreDrive")
             }
         } else {
-            uhd = CapabilityReadiness(id: "cap-uhd", title: "4K UHD 蓝光", severity: .error, statusText: "需有效 MakeMKV + LibreDrive")
+            uhd = CapabilityReadiness(
+                id: "cap-uhd",
+                title: "4K UHD 蓝光",
+                severity: .error,
+                statusText: makeMKVUnhealthyReason ?? "需有效 MakeMKV + LibreDrive"
+            )
         }
 
         // 3. Japanese Region 2 DVD

@@ -136,19 +136,22 @@ public struct ProcessCaptureResult: Sendable, Equatable {
     public let stderrData: Data
     public let timedOut: Bool
     public let launchError: String?
+    public let terminatedBySignal: Bool
 
     public init(
         exitCode: Int32,
         outputData: Data = Data(),
         timedOut: Bool = false,
         launchError: String? = nil,
-        stderrData: Data = Data()
+        stderrData: Data = Data(),
+        terminatedBySignal: Bool = false
     ) {
         self.exitCode = exitCode
         self.outputData = outputData
         self.stderrData = stderrData
         self.timedOut = timedOut
         self.launchError = launchError
+        self.terminatedBySignal = terminatedBySignal
     }
 
     public var outputString: String {
@@ -278,6 +281,7 @@ public enum ProcessRunner {
 
         let stillRunning = process.isRunning
         let exitCode: Int32 = stillRunning ? -15 : process.terminationStatus
+        let terminatedBySignal = !stillRunning && (process.terminationReason == .uncaughtSignal)
         let effectiveTimedOut = didTimeout || stillRunning
 
         return ProcessCaptureResult(
@@ -285,7 +289,8 @@ public enum ProcessRunner {
             outputData: outputBox.snapshot(),
             timedOut: effectiveTimedOut,
             launchError: nil,
-            stderrData: stderrBox.snapshot()
+            stderrData: stderrBox.snapshot(),
+            terminatedBySignal: terminatedBySignal
         )
     }
 
@@ -384,13 +389,15 @@ public enum ProcessRunner {
 
         let stillRunning = process.isRunning
         let exitCode: Int32 = stillRunning ? -15 : process.terminationStatus
+        let terminatedBySignal = !stillRunning && (process.terminationReason == .uncaughtSignal)
         let effectiveTimedOut = didTimeout || stillRunning
 
         return ProcessCaptureResult(
             exitCode: exitCode,
             outputData: Data(),
             timedOut: effectiveTimedOut,
-            launchError: nil
+            launchError: nil,
+            terminatedBySignal: terminatedBySignal
         )
     }
 
