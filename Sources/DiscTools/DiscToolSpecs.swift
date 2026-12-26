@@ -128,35 +128,35 @@ public enum UDFMasteringSpec {
 
     /// Recursively removes `.DS_Store`, `._*` AppleDouble files, `.Spotlight-V100`, `.fseventsd`,
     /// and `.Trashes` throughout a staged UDF 2.50 tree. Returns the number of removed items.
+    /// Note: Uses `contentsOfDirectory(atPath:)` (POSIX `readdir`) rather than `enumerator(at: URL)`
+    /// because macOS `CFURLEnumerator` hides `._*` AppleDouble entries by default.
     @discardableResult
     public static func stripMetadataArtifacts(in directory: URL) -> Int {
         let fm = FileManager.default
         let forbiddenSet = Set(forbiddenStagingEntries)
-        guard let enumerator = fm.enumerator(
-            at: directory,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: []
-        ) else {
-            return 0
-        }
-
-        var targets: [URL] = []
-        for case let itemURL as URL in enumerator {
-            let name = itemURL.lastPathComponent
-            if forbiddenSet.contains(name) || name.hasPrefix("._") {
-                targets.append(itemURL)
-                let isDir = (try? itemURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                if isDir {
-                    enumerator.skipDescendants()
-                }
-            }
-        }
-
-        // Remove deepest paths first so parent directories never interfere with children.
+        var stack: [URL] = [directory]
         var removedCount = 0
-        for target in targets.sorted(by: { $0.path.count > $1.path.count }) {
-            if (try? fm.removeItem(at: target)) != nil {
-                removedCount += 1
+
+        while let currentDir = stack.popLast() {
+            guard let entries = try? fm.contentsOfDirectory(atPath: currentDir.path) else {
+                continue
+            }
+            for name in entries {
+                let itemURL = currentDir.appendingPathComponent(name)
+                if forbiddenSet.contains(name) || name.hasPrefix("._") {
+                    if (try? fm.removeItem(at: itemURL)) != nil {
+                        removedCount += 1
+                    }
+                    continue
+                }
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: itemURL.path, isDirectory: &isDir), isDir.boolValue {
+                    // Avoid traversing symbolic links into external directories.
+                    let attrs = try? fm.attributesOfItem(atPath: itemURL.path)
+                    if (attrs?[.type] as? FileAttributeType) == .typeDirectory {
+                        stack.append(itemURL)
+                    }
+                }
             }
         }
         return removedCount
