@@ -171,17 +171,59 @@ final class Phase2DoctorTests: XCTestCase {
     }
 
     func testMakeMKVRobotParserTimeoutCrashNotEnabledAndCSVEscapes() {
+        XCTAssertEqual(
+            MakeMKVProbeRunner.probeArguments,
+            ["-r", "--cache=1", "--progress=-same", "info", "disc:9999"]
+        )
+
         let timeoutReport = MakeMKVRobotParser.parse(output: "", timedOut: true)
         XCTAssertTrue(timeoutReport.timedOut)
         XCTAssertFalse(timeoutReport.isHealthy)
         XCTAssertNotNil(timeoutReport.errorSummary)
         XCTAssertFalse(EnvironmentDoctor.isMakeMKVActiveReady(libraryOK: true, probe: timeoutReport))
 
-        // Non-zero exit code / crash must populate errorSummary and mark unhealthy.
+        // Non-zero exit code with no startup banner or signal crash must mark unhealthy.
+        let emptyExitReport = MakeMKVRobotParser.parse(output: "", timedOut: false, exitCode: 1)
+        XCTAssertFalse(emptyExitReport.isHealthy)
+        XCTAssertNotNil(emptyExitReport.errorSummary)
+
         let crashedReport = MakeMKVRobotParser.parse(output: "", timedOut: false, exitCode: 139)
         XCTAssertFalse(crashedReport.isHealthy)
         XCTAssertNotNil(crashedReport.errorSummary)
         XCTAssertFalse(EnvironmentDoctor.isMakeMKVActiveReady(libraryOK: true, probe: crashedReport))
+
+        let startupThenSigsegv = """
+        MSG:1005,0,1,"MakeMKV v2.1.0 darwin(arm64-release) started","%1 started","MakeMKV v2.1.0 darwin(arm64-release)"
+        """
+        let signalCrashReport = MakeMKVRobotParser.parse(
+            output: startupThenSigsegv,
+            timedOut: false,
+            exitCode: 11,
+            terminatedBySignal: true
+        )
+        XCTAssertFalse(signalCrashReport.isHealthy)
+        XCTAssertNotNil(signalCrashReport.errorSummary)
+
+        // Clean startup followed by expected "Failed to open disc" on dummy target (`disc:9999` / `list`)
+        // commonly exits non-zero (e.g. 1 or 255) on real Macs and MUST still report healthy.
+        let dummyDiscOutput = """
+        MSG:1005,0,1,"MakeMKV v2.1.0 darwin(arm64-release) started","%1 started","MakeMKV v2.1.0 darwin(arm64-release)"
+        DRV:0,256,999,0,"","",""
+        MSG:5010,0,0,"Failed to open disc","Failed to open disc"
+        TCOUNT:0
+        """
+        for expectedProbeExit: Int32 in [0, 1, 10, 255] {
+            let okReport = MakeMKVRobotParser.parse(
+                output: dummyDiscOutput,
+                timedOut: false,
+                exitCode: expectedProbeExit,
+                terminatedBySignal: false
+            )
+            XCTAssertTrue(okReport.isHealthy, "Expected clean startup with dummy-disc exit \(expectedProbeExit) to be healthy")
+            XCTAssertNil(okReport.errorSummary)
+            XCTAssertEqual(okReport.version, "v2.1.0")
+            XCTAssertTrue(EnvironmentDoctor.isMakeMKVActiveReady(libraryOK: true, probe: okReport))
+        }
 
         // "Status: Not enabled" must map to .disabled (never falsely .enabled).
         let notEnabledOutput = """

@@ -88,9 +88,14 @@ public struct MakeMKVProbeReport: Sendable, Codable, Equatable {
     }
 }
 
-/// Pure robot-mode parser for `makemkvcon -r --progress=-same info list` output.
+/// Pure robot-mode parser for `makemkvcon -r --cache=1 --progress=-same info disc:9999` output.
 public enum MakeMKVRobotParser {
-    public static func parse(output: String, timedOut: Bool = false, exitCode: Int32 = 0) -> MakeMKVProbeReport {
+    public static func parse(
+        output: String,
+        timedOut: Bool = false,
+        exitCode: Int32 = 0,
+        terminatedBySignal: Bool = false
+    ) -> MakeMKVProbeReport {
         var version: String?
         var isEvaluationExpired = false
         var isVersionTooOld = false
@@ -194,6 +199,14 @@ public enum MakeMKVRobotParser {
             )
         }
 
+        let isSignalCrash = terminatedBySignal || exitCode < 0 || (exitCode >= 129 && exitCode <= 192)
+        // `makemkvcon -r info disc:9999` (or `info list`) intentionally targets a nonexistent dummy disc
+        // to enumerate optical drives and verify authorization. After emitting a clean startup banner
+        // (`MSG:1005` -> `version != nil`) with no expiry or version error, makemkvcon commonly exits with
+        // a non-zero status (e.g. 1 / 10 / 255) alongside `MSG:5010 Failed to open disc`. Only treat
+        // non-zero exit codes as fatal when the process crashed by signal or never started cleanly.
+        let sawCleanStartup = (version != nil)
+
         var errorSummary: String?
         if timedOut {
             errorSummary = "makemkvcon 探测超时（部分 USB 光驱盒在 SDF auto 阶段可能挂起），建议断开重连光驱或更新 MakeMKV。"
@@ -201,7 +214,9 @@ public enum MakeMKVRobotParser {
             errorSummary = "MakeMKV Beta Key / 试用期已过期，libmmbd_new 会静默失效。请在 MakeMKV 中更新最新 Beta Key 或输入永久授权。"
         } else if isVersionTooOld {
             errorSummary = "MakeMKV 版本过旧，请前往 makemkv.com 更新至最新版本。"
-        } else if exitCode != 0 {
+        } else if isSignalCrash {
+            errorSummary = "makemkvcon 异常崩溃（exit code \(exitCode)），请检查 MakeMKV 安装完整性或重新安装 MakeMKV。"
+        } else if exitCode != 0 && !sawCleanStartup {
             errorSummary = "makemkvcon 异常退出（exit code \(exitCode)），请检查 MakeMKV 安装完整性或系统权限。"
         }
 
@@ -321,10 +336,11 @@ public enum MakeMKVRobotParser {
     }
 }
 
-/// Runs `/Applications/MakeMKV.app/Contents/MacOS/makemkvcon -r info list` with a strict watchdog timeout
-/// and concurrent pipe draining (prevents 64 KB pipe buffer deadlocks).
+/// Runs `/Applications/MakeMKV.app/Contents/MacOS/makemkvcon -r --cache=1 --progress=-same info disc:9999`
+/// with a strict watchdog timeout and concurrent pipe draining (prevents 64 KB pipe buffer deadlocks).
 public enum MakeMKVProbeRunner {
     public static let defaultExecutable = "/Applications/MakeMKV.app/Contents/MacOS/makemkvcon"
+    public static let probeArguments = ["-r", "--cache=1", "--progress=-same", "info", "disc:9999"]
 
     public static func run(
         executablePath: String = defaultExecutable,
@@ -339,7 +355,7 @@ public enum MakeMKVProbeRunner {
 
         let result = await ProcessRunner.runCapture(
             executable: executablePath,
-            arguments: ["-r", "--progress=-same", "info", "list"],
+            arguments: probeArguments,
             timeoutSeconds: timeoutSeconds
         )
         if let launchError = result.launchError {
@@ -351,7 +367,8 @@ public enum MakeMKVProbeRunner {
         return MakeMKVRobotParser.parse(
             output: result.outputString,
             timedOut: result.timedOut,
-            exitCode: result.exitCode
+            exitCode: result.exitCode,
+            terminatedBySignal: result.terminatedBySignal
         )
     }
 }
