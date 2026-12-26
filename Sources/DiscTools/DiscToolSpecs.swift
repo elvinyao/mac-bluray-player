@@ -146,9 +146,10 @@ public enum UDFMasteringSpec {
             defer { closedir(dir) }
 
             while let entry = readdir(dir) {
-                var dName = entry.pointee.d_name
-                let name = withUnsafePointer(to: &dName) { ptr in
-                    ptr.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: dName)) {
+                let dName = entry.pointee.d_name
+                let dNameSize = MemoryLayout.size(ofValue: dName)
+                let name = withUnsafePointer(to: dName) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: dNameSize) {
                         String(cString: $0)
                     }
                 }

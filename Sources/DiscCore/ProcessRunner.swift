@@ -82,80 +82,99 @@ public enum ProcessRunner {
         timeoutSeconds: TimeInterval? = nil,
         cancellation: ProcessCancellationHandle? = nil
     ) async -> ProcessCaptureResult {
-        await Task.detached(priority: .utility) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = arguments
-            if !extraEnvironment.isEmpty {
-                var env = ProcessInfo.processInfo.environment
-                for (k, v) in extraEnvironment { env[k] = v }
-                process.environment = env
-            }
-
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-
-            let exitSemaphore = DispatchSemaphore(value: 0)
-            process.terminationHandler = { _ in
-                exitSemaphore.signal()
-            }
-
-            do {
-                try process.run()
-            } catch {
-                return ProcessCaptureResult(
-                    exitCode: -1,
-                    outputData: Data(),
-                    timedOut: false,
-                    launchError: error.localizedDescription
-                )
-            }
-
-            // Close parent's write end immediately so EOF propagates cleanly once child exits.
-            try? pipe.fileHandleForWriting.close()
-            cancellation?.attach(process)
-
-            // Drain pipe concurrently BEFORE waiting for exit (prevents 64 KB pipe buffer deadlock).
-            let outputBox = DataAccumulator()
-            let readGroup = DispatchGroup()
-            readGroup.enter()
+        await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                outputBox.append(data)
-                readGroup.leave()
+                let result = runCaptureSync(
+                    executable: executable,
+                    arguments: arguments,
+                    extraEnvironment: extraEnvironment,
+                    timeoutSeconds: timeoutSeconds,
+                    cancellation: cancellation
+                )
+                continuation.resume(returning: result)
             }
+        }
+    }
 
-            var didTimeout = false
-            if let timeoutSeconds {
-                let waitResult = exitSemaphore.wait(timeout: .now() + timeoutSeconds)
-                if waitResult == .timedOut {
-                    didTimeout = true
-                    if process.isRunning {
-                        process.terminate()
-                        if exitSemaphore.wait(timeout: .now() + 2.0) == .timedOut && process.isRunning {
-                            #if canImport(Darwin)
-                            kill(process.processIdentifier, SIGKILL)
-                            #endif
-                            _ = exitSemaphore.wait(timeout: .now() + 1.0)
-                        }
+    private static func runCaptureSync(
+        executable: String,
+        arguments: [String],
+        extraEnvironment: [String: String],
+        timeoutSeconds: TimeInterval?,
+        cancellation: ProcessCancellationHandle?
+    ) -> ProcessCaptureResult {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        if !extraEnvironment.isEmpty {
+            var env = ProcessInfo.processInfo.environment
+            for (k, v) in extraEnvironment { env[k] = v }
+            process.environment = env
+        }
+
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            exitSemaphore.signal()
+        }
+
+        do {
+            try process.run()
+        } catch {
+            return ProcessCaptureResult(
+                exitCode: -1,
+                outputData: Data(),
+                timedOut: false,
+                launchError: error.localizedDescription
+            )
+        }
+
+        // Close parent's write end immediately so EOF propagates cleanly once child exits.
+        try? pipe.fileHandleForWriting.close()
+        cancellation?.attach(process)
+
+        // Drain pipe concurrently BEFORE waiting for exit (prevents 64 KB pipe buffer deadlock).
+        let outputBox = DataAccumulator()
+        let readGroup = DispatchGroup()
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            outputBox.append(data)
+            readGroup.leave()
+        }
+
+        var didTimeout = false
+        if let timeoutSeconds {
+            let waitResult = exitSemaphore.wait(timeout: .now() + timeoutSeconds)
+            if waitResult == .timedOut {
+                didTimeout = true
+                if process.isRunning {
+                    process.terminate()
+                    if exitSemaphore.wait(timeout: .now() + 2.0) == .timedOut && process.isRunning {
+                        #if canImport(Darwin)
+                        kill(process.processIdentifier, SIGKILL)
+                        #endif
+                        _ = exitSemaphore.wait(timeout: .now() + 1.0)
                     }
                 }
-            } else {
-                exitSemaphore.wait()
             }
+        } else {
+            exitSemaphore.wait()
+        }
 
-            cancellation?.detach()
-            _ = readGroup.wait(timeout: .now() + 5.0)
-            try? pipe.fileHandleForReading.close()
+        cancellation?.detach()
+        _ = readGroup.wait(timeout: .now() + 5.0)
+        try? pipe.fileHandleForReading.close()
 
-            return ProcessCaptureResult(
-                exitCode: process.terminationStatus,
-                outputData: outputBox.snapshot(),
-                timedOut: didTimeout,
-                launchError: nil
-            )
-        }.value
+        return ProcessCaptureResult(
+            exitCode: process.terminationStatus,
+            outputData: outputBox.snapshot(),
+            timedOut: didTimeout,
+            launchError: nil
+        )
     }
 
     /// Runs a child process and streams complete `\n`/`\r`-delimited lines with proper chunk buffering
@@ -167,87 +186,106 @@ public enum ProcessRunner {
         cancellation: ProcessCancellationHandle? = nil,
         onLine: @escaping @Sendable (String) -> Void
     ) async -> ProcessCaptureResult {
-        await Task.detached(priority: .utility) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = arguments
-            if !extraEnvironment.isEmpty {
-                var env = ProcessInfo.processInfo.environment
-                for (k, v) in extraEnvironment { env[k] = v }
-                process.environment = env
-            }
-
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-
-            let exitSemaphore = DispatchSemaphore(value: 0)
-            let eofSemaphore = DispatchSemaphore(value: 0)
-            let lineBuffer = StreamingLineBuffer()
-            let eofFlag = OnceFlag()
-
-            process.terminationHandler = { _ in
-                exitSemaphore.signal()
-            }
-
-            pipe.fileHandleForReading.readabilityHandler = { handle in
-                let data = handle.availableData
-                if data.isEmpty {
-                    // Critical: clear handler immediately on EOF to prevent 100% CPU spin.
-                    handle.readabilityHandler = nil
-                    if eofFlag.markDone() {
-                        eofSemaphore.signal()
-                    }
-                    return
-                }
-                let lines = lineBuffer.appendAndExtractLines(data)
-                for line in lines {
-                    onLine(line)
-                }
-            }
-
-            do {
-                try process.run()
-            } catch {
-                pipe.fileHandleForReading.readabilityHandler = nil
-                return ProcessCaptureResult(
-                    exitCode: -1,
-                    outputData: Data(),
-                    timedOut: false,
-                    launchError: error.localizedDescription
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let result = runStreamingSync(
+                    executable: executable,
+                    arguments: arguments,
+                    extraEnvironment: extraEnvironment,
+                    cancellation: cancellation,
+                    onLine: onLine
                 )
+                continuation.resume(returning: result)
             }
+        }
+    }
 
-            try? pipe.fileHandleForWriting.close()
-            cancellation?.attach(process)
+    private static func runStreamingSync(
+        executable: String,
+        arguments: [String],
+        extraEnvironment: [String: String],
+        cancellation: ProcessCancellationHandle?,
+        onLine: @escaping @Sendable (String) -> Void
+    ) -> ProcessCaptureResult {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        if !extraEnvironment.isEmpty {
+            var env = ProcessInfo.processInfo.environment
+            for (k, v) in extraEnvironment { env[k] = v }
+            process.environment = env
+        }
 
-            exitSemaphore.wait()
-            cancellation?.detach()
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
 
-            // Wait briefly for the readabilityHandler to observe EOF and flush remaining chunks.
-            _ = eofSemaphore.wait(timeout: .now() + 1.0)
-            pipe.fileHandleForReading.readabilityHandler = nil
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        let eofSemaphore = DispatchSemaphore(value: 0)
+        let lineBuffer = StreamingLineBuffer()
+        let eofFlag = OnceFlag()
 
-            // Drain any residual bytes buffered in the kernel pipe after handler removal.
-            let tailData = pipe.fileHandleForReading.readDataToEndOfFile()
-            if !tailData.isEmpty {
-                for line in lineBuffer.appendAndExtractLines(tailData) {
-                    onLine(line)
+        process.terminationHandler = { _ in
+            exitSemaphore.signal()
+        }
+
+        pipe.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                // Critical: clear handler immediately on EOF to prevent 100% CPU spin.
+                handle.readabilityHandler = nil
+                if eofFlag.markDone() {
+                    eofSemaphore.signal()
                 }
+                return
             }
-            if let finalLine = lineBuffer.flushRemainder() {
-                onLine(finalLine)
+            let lines = lineBuffer.appendAndExtractLines(data)
+            for line in lines {
+                onLine(line)
             }
+        }
 
-            try? pipe.fileHandleForReading.close()
-
+        do {
+            try process.run()
+        } catch {
+            pipe.fileHandleForReading.readabilityHandler = nil
             return ProcessCaptureResult(
-                exitCode: process.terminationStatus,
+                exitCode: -1,
                 outputData: Data(),
                 timedOut: false,
-                launchError: nil
+                launchError: error.localizedDescription
             )
-        }.value
+        }
+
+        try? pipe.fileHandleForWriting.close()
+        cancellation?.attach(process)
+
+        exitSemaphore.wait()
+        cancellation?.detach()
+
+        // Wait briefly for the readabilityHandler to observe EOF and flush remaining chunks.
+        _ = eofSemaphore.wait(timeout: .now() + 1.0)
+        pipe.fileHandleForReading.readabilityHandler = nil
+
+        // Drain any residual bytes buffered in the kernel pipe after handler removal.
+        let tailData = pipe.fileHandleForReading.readDataToEndOfFile()
+        if !tailData.isEmpty {
+            for line in lineBuffer.appendAndExtractLines(tailData) {
+                onLine(line)
+            }
+        }
+        if let finalLine = lineBuffer.flushRemainder() {
+            onLine(finalLine)
+        }
+
+        try? pipe.fileHandleForReading.close()
+
+        return ProcessCaptureResult(
+            exitCode: process.terminationStatus,
+            outputData: Data(),
+            timedOut: false,
+            launchError: nil
+        )
     }
 }
 
