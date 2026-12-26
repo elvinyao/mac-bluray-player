@@ -96,7 +96,9 @@ let package = Package(
             name: "DiscTools",
             dependencies: [
                 "DiscCore"
-            ]
+            ],
+            swiftSettings: nativeSwiftSettings,
+            linkerSettings: nativeLibLinkerSettings
         ),
         .executableTarget(
             name: "MacBluRayPlayerApp",
