@@ -6,14 +6,16 @@ import MediaPlayer
 /// Prevents macOS display sleep during active video playback using `IOPMAssertion`.
 @MainActor
 public final class SleepAssertionManager {
-    private var assertionID: IOPMAssertionID = 0
-    private var isHoldingAssertion = false
+    private nonisolated(unsafe) var assertionID: IOPMAssertionID = 0
+    private nonisolated(unsafe) var isHoldingAssertion = false
 
     public init() {}
 
     deinit {
         if isHoldingAssertion {
             IOPMAssertionRelease(assertionID)
+            assertionID = 0
+            isHoldingAssertion = false
         }
     }
 
@@ -43,6 +45,7 @@ public final class SleepAssertionManager {
 public final class NowPlayingBridge {
     private weak var engine: MPVEngine?
     private var isRegistered = false
+    private var commandTargets: [(MPRemoteCommand, Any)] = []
 
     public init() {}
 
@@ -53,38 +56,37 @@ public final class NowPlayingBridge {
 
         let center = MPRemoteCommandCenter.shared()
 
-        center.playCommand.isEnabled = true
-        center.playCommand.addTarget { [weak self] _ in
+        let playToken = center.playCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.engine?.resume() }
             return .success
         }
+        commandTargets.append((center.playCommand, playToken))
 
-        center.pauseCommand.isEnabled = true
-        center.pauseCommand.addTarget { [weak self] _ in
+        let pauseToken = center.pauseCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.engine?.pause() }
             return .success
         }
+        commandTargets.append((center.pauseCommand, pauseToken))
 
-        center.togglePlayPauseCommand.isEnabled = true
-        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+        let toggleToken = center.togglePlayPauseCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.engine?.togglePause() }
             return .success
         }
+        commandTargets.append((center.togglePlayPauseCommand, toggleToken))
 
-        center.nextTrackCommand.isEnabled = true
-        center.nextTrackCommand.addTarget { [weak self] _ in
+        let nextToken = center.nextTrackCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.engine?.nextChapter() }
             return .success
         }
+        commandTargets.append((center.nextTrackCommand, nextToken))
 
-        center.previousTrackCommand.isEnabled = true
-        center.previousTrackCommand.addTarget { [weak self] _ in
+        let prevToken = center.previousTrackCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.engine?.previousChapter() }
             return .success
         }
+        commandTargets.append((center.previousTrackCommand, prevToken))
 
-        center.changePlaybackPositionCommand.isEnabled = true
-        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+        let seekToken = center.changePlaybackPositionCommand.addTarget { [weak self] event in
             guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else {
                 return .commandFailed
             }
@@ -92,6 +94,30 @@ public final class NowPlayingBridge {
             Task { @MainActor in self?.engine?.seek(to: target) }
             return .success
         }
+        commandTargets.append((center.changePlaybackPositionCommand, seekToken))
+
+        // Keep media keys disabled while idle so we do not hijack other media apps.
+        setCommandsEnabled(false)
+    }
+
+    public func setCommandsEnabled(_ enabled: Bool) {
+        for (command, _) in commandTargets {
+            command.isEnabled = enabled
+        }
+    }
+
+    public func detach() {
+        for (command, token) in commandTargets {
+            command.isEnabled = false
+            command.removeTarget(token)
+        }
+        commandTargets.removeAll()
+        isRegistered = false
+        engine = nil
+
+        let infoCenter = MPNowPlayingInfoCenter.default()
+        infoCenter.nowPlayingInfo = nil
+        infoCenter.playbackState = .stopped
     }
 
     public func updateMetadata(
@@ -101,6 +127,8 @@ public final class NowPlayingBridge {
         rate: Double,
         isActive: Bool
     ) {
+        setCommandsEnabled(isActive)
+
         let infoCenter = MPNowPlayingInfoCenter.default()
         guard isActive else {
             infoCenter.nowPlayingInfo = nil
@@ -121,11 +149,13 @@ public final class NowPlayingBridge {
     }
 }
 
-/// Applies or clears macOS window floating (always-on-top) level on the key playback window.
+/// Applies or clears macOS window floating (always-on-top) level on the main playback window.
 @MainActor
 public enum WindowLevelController {
     public static func setAlwaysOnTop(_ enabled: Bool) {
-        let targetWindow = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first
+        guard let app = NSApp else { return }
+        let targetWindow = app.mainWindow
+            ?? app.windows.first(where: { !($0 is NSPanel) && $0.canBecomeMain })
         targetWindow?.level = enabled ? .floating : .normal
     }
 }

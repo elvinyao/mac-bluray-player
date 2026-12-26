@@ -3,6 +3,9 @@ import Foundation
 /// Parses Blu-ray Disc Meta-Data XML files (`BDMV/META/DL/bdmt_*.xml`) with a
 /// Japanese-first fallback chain: `bdmt_jpn.xml` -> `bdmt_eng.xml` -> any `bdmt_*.xml` -> volume label.
 public struct BDMTParser: Sendable {
+    /// Hard cap on BDMT XML payload size (2 MB) to prevent OOM or special-device read hangs.
+    public static let maxXMLBytes = 2 * 1024 * 1024
+
     public init() {}
 
     /// Parse raw XML data from a single `bdmt_<lang>.xml` file.
@@ -11,9 +14,14 @@ public struct BDMTParser: Sendable {
         languageCode: String? = nil,
         metaDirectory: URL? = nil
     ) -> DiscMetadata? {
+        guard !data.isEmpty, data.count <= Self.maxXMLBytes else {
+            return nil
+        }
+
         let delegate = ParserDelegate(metaDirectory: metaDirectory)
         let parser = XMLParser(data: data)
         parser.shouldProcessNamespaces = true
+        parser.shouldResolveExternalEntities = false
         parser.delegate = delegate
         guard parser.parse() else {
             return nil
@@ -71,14 +79,63 @@ public struct BDMTParser: Sendable {
             }
 
             for candidate in orderedCandidates {
-                if let data = try? Data(contentsOf: candidate.url),
-                   let parsed = parse(data: data, languageCode: candidate.lang, metaDirectory: metaDir) {
-                    return parsed
+                guard Self.isContained(fileURL: candidate.url, within: metaDir),
+                      let data = Self.readBoundedXMLData(at: candidate.url),
+                      let parsed = parse(data: data, languageCode: candidate.lang, metaDirectory: metaDir) else {
+                    continue
                 }
+                return parsed
             }
         }
 
         return DiscMetadata(title: fallbackVolumeLabel, languageCode: nil)
+    }
+
+    /// Verifies that `fileURL`, after resolving symlinks and standardizing `..` segments,
+    /// resides strictly inside `directory`.
+    internal static func isContained(fileURL: URL, within directory: URL) -> Bool {
+        let canonicalBase = directory.resolvingSymlinksInPath().standardizedFileURL
+        let canonicalTarget = fileURL.resolvingSymlinksInPath().standardizedFileURL
+        let basePath = canonicalBase.path.hasSuffix("/") ? canonicalBase.path : (canonicalBase.path + "/")
+        return canonicalTarget.path.hasPrefix(basePath) && canonicalTarget.path != canonicalBase.path
+    }
+
+    /// Resolves a `<thumbnail href="...">` strictly inside `metaDirectory`, rejecting path traversal,
+    /// absolute paths, and symlinks escaping `BDMV/META/DL/`.
+    internal static func safeThumbnailURL(href: String, metaDirectory: URL) -> URL? {
+        let trimmed = href.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("/"),
+              !trimmed.hasPrefix("~"),
+              !trimmed.contains("\\"),
+              !trimmed.contains("\0") else {
+            return nil
+        }
+        let candidate = metaDirectory.appendingPathComponent(trimmed)
+        guard isContained(fileURL: candidate, within: metaDirectory) else {
+            return nil
+        }
+        return candidate.resolvingSymlinksInPath().standardizedFileURL
+    }
+
+    private static func readBoundedXMLData(at url: URL) -> Data? {
+        let canonicalURL = url.resolvingSymlinksInPath().standardizedFileURL
+        guard let values = try? canonicalURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true else {
+            return nil
+        }
+        if let fileSize = values.fileSize, fileSize > maxXMLBytes {
+            return nil
+        }
+        guard let handle = try? FileHandle(forReadingFrom: canonicalURL) else {
+            return nil
+        }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: maxXMLBytes + 1),
+              data.count <= maxXMLBytes else {
+            return nil
+        }
+        return data
     }
 
     private final class ParserDelegate: NSObject, XMLParserDelegate {
@@ -107,14 +164,26 @@ public struct BDMTParser: Sendable {
             currentText = ""
 
             if localName == "thumbnail", let href = attributeDict["href"], !href.isEmpty {
-                let resolved = metaDirectory?.appendingPathComponent(href)
-                thumbnails.append(
-                    DiscThumbnail(
-                        filename: href,
-                        size: attributeDict["size"],
-                        resolvedURL: resolved
+                if let metaDirectory {
+                    guard let safeURL = BDMTParser.safeThumbnailURL(href: href, metaDirectory: metaDirectory) else {
+                        return
+                    }
+                    thumbnails.append(
+                        DiscThumbnail(
+                            filename: href,
+                            size: attributeDict["size"],
+                            resolvedURL: safeURL
+                        )
                     )
-                )
+                } else {
+                    thumbnails.append(
+                        DiscThumbnail(
+                            filename: href,
+                            size: attributeDict["size"],
+                            resolvedURL: nil
+                        )
+                    )
+                }
             }
         }
 

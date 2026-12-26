@@ -15,6 +15,7 @@ public struct OpticalDiskEventPayload: Sendable, Equatable {
     public let volumeName: String?
     public let isEjectable: Bool
     public let preclassifiedMediaType: MediaType
+    public let devicePath: String?
 
     public init(
         bsdName: String,
@@ -27,7 +28,8 @@ public struct OpticalDiskEventPayload: Sendable, Equatable {
         mountPath: String? = nil,
         volumeName: String? = nil,
         isEjectable: Bool = true,
-        preclassifiedMediaType: MediaType = .unknown
+        preclassifiedMediaType: MediaType = .unknown,
+        devicePath: String? = nil
     ) {
         self.bsdName = bsdName
         self.isRemoval = isRemoval
@@ -40,12 +42,14 @@ public struct OpticalDiskEventPayload: Sendable, Equatable {
         self.volumeName = volumeName
         self.isEjectable = isEjectable
         self.preclassifiedMediaType = preclassifiedMediaType
+        self.devicePath = devicePath
     }
 }
 
 /// Monitors physical USB/internal optical drives and mounted Blu-ray/DVD discs via macOS
-/// `DiskArbitration`, filtering out virtual disk images (`IOHDIXHDDrive`), classifying optical
-/// volumes off `@MainActor`, and deduplicating whole-disk (`disk4`) + partition (`disk4s1`) nodes.
+/// `DiskArbitration`, filtering out virtual disk images (`IOHDIXHDDrive` / `AppleDiskImage` /
+/// `Virtual Interface`), classifying optical volumes off `@MainActor`, and deduplicating
+/// whole-disk (`disk4`) + partition (`disk4s1`) nodes.
 @MainActor
 public final class OpticalDriveMonitor: ObservableObject {
     @Published public private(set) var drives: [OpticalDrive] = []
@@ -108,69 +112,120 @@ public final class OpticalDriveMonitor: ObservableObject {
         self.session = nil
     }
 
-    /// Unmounts all volumes on the given optical disc (`disk4` or `disk4s1`).
-    public func unmount(bsdName: String) async throws {
+    /// Unmounts all volumes on the given optical disc (`disk4` or `disk4s1`) using an isolated
+    /// short-lived `DASession` with a bounded timeout so `stop()` or hung callbacks never deadlock.
+    public func unmount(bsdName: String, timeoutSeconds: TimeInterval = 10.0) async throws {
         let wholeBSD = Self.wholeDiskBSDName(from: bsdName)
-        let (daSession, isTemporary) = try activeOrTemporarySession()
-        defer {
-            if isTemporary {
-                DASessionSetDispatchQueue(daSession, nil)
-            }
-        }
-        guard let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, daSession, wholeBSD) else {
-            throw NSError(domain: "OpticalDriveMonitor", code: -2, userInfo: [NSLocalizedDescriptionKey: "Unable to resolve optical drive \(wholeBSD)"])
-        }
-
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let box = DADissenterContinuationBox(continuation: continuation)
-            let ptr = Unmanaged.passRetained(box).toOpaque()
-            DADiskUnmount(disk, DADiskUnmountOptions(kDADiskUnmountOptionWhole), opticalDiskUnmountCallback, ptr)
-        }
+        try await runDiskArbitrationOperation(.unmount, wholeBSD: wholeBSD, timeoutSeconds: timeoutSeconds)
     }
 
-    /// Safely unmounts and ejects the optical disc with the given BSD name (e.g. `disk4` or `disk4s1`).
-    public func eject(bsdName: String) async throws {
+    /// Safely unmounts and ejects the optical disc with the given BSD name (e.g. `disk4` or `disk4s1`)
+    /// using isolated short-lived `DASession`s with bounded timeouts.
+    public func eject(bsdName: String, timeoutSeconds: TimeInterval = 10.0) async throws {
         let wholeBSD = Self.wholeDiskBSDName(from: bsdName)
         // Best-effort unmount first so Finder/Spotlight release handles before ejecting.
-        try? await unmount(bsdName: wholeBSD)
+        try? await unmount(bsdName: wholeBSD, timeoutSeconds: timeoutSeconds)
+        try await runDiskArbitrationOperation(.eject, wholeBSD: wholeBSD, timeoutSeconds: timeoutSeconds)
+    }
 
-        let (daSession, isTemporary) = try activeOrTemporarySession()
-        defer {
-            if isTemporary {
-                DASessionSetDispatchQueue(daSession, nil)
+    private enum DAOperation: Sendable {
+        case unmount
+        case eject
+
+        var verb: String {
+            switch self {
+            case .unmount: return "Unmount"
+            case .eject: return "Eject"
             }
-        }
-        guard let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, daSession, wholeBSD) else {
-            throw NSError(domain: "OpticalDriveMonitor", code: -2, userInfo: [NSLocalizedDescriptionKey: "Unable to resolve optical drive \(wholeBSD)"])
-        }
-
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let box = DADissenterContinuationBox(continuation: continuation)
-            let ptr = Unmanaged.passRetained(box).toOpaque()
-            DADiskEject(disk, DADiskEjectOptions(kDADiskEjectOptionDefault), opticalDiskEjectCallback, ptr)
         }
     }
 
-    private func activeOrTemporarySession() throws -> (session: DASession, isTemporary: Bool) {
-        if let existing = session {
-            return (existing, false)
+    private func runDiskArbitrationOperation(
+        _ operation: DAOperation,
+        wholeBSD: String,
+        timeoutSeconds: TimeInterval
+    ) async throws {
+        let queue = self.daQueue
+        let box = DADissenterContinuationBox()
+
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                box.install(continuation: continuation)
+                queue.async {
+                    guard let tempSession = DASessionCreate(kCFAllocatorDefault) else {
+                        box.complete(
+                            .failure(
+                                NSError(
+                                    domain: "OpticalDriveMonitor",
+                                    code: -1,
+                                    userInfo: [NSLocalizedDescriptionKey: "DiskArbitration unavailable"]
+                                )
+                            )
+                        )
+                        return
+                    }
+                    guard let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, tempSession, wholeBSD) else {
+                        box.complete(
+                            .failure(
+                                NSError(
+                                    domain: "OpticalDriveMonitor",
+                                    code: -2,
+                                    userInfo: [NSLocalizedDescriptionKey: "Unable to resolve optical drive \(wholeBSD)"]
+                                )
+                            )
+                        )
+                        return
+                    }
+
+                    let timeoutItem = DispatchWorkItem { [weak box] in
+                        box?.complete(
+                            .failure(
+                                NSError(
+                                    domain: "OpticalDriveMonitor",
+                                    code: -3,
+                                    userInfo: [
+                                        NSLocalizedDescriptionKey: "\(operation.verb) timed out after \(Int(timeoutSeconds))s for \(wholeBSD)"
+                                    ]
+                                )
+                            )
+                        )
+                    }
+
+                    box.attach(session: tempSession, timeoutItem: timeoutItem)
+                    DASessionSetDispatchQueue(tempSession, queue)
+                    queue.asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutItem)
+
+                    let ptr = Unmanaged.passUnretained(box).toOpaque()
+                    switch operation {
+                    case .unmount:
+                        DADiskUnmount(disk, DADiskUnmountOptions(kDADiskUnmountOptionWhole), opticalDiskUnmountCallback, ptr)
+                    case .eject:
+                        DADiskEject(disk, DADiskEjectOptions(kDADiskEjectOptionDefault), opticalDiskEjectCallback, ptr)
+                    }
+                }
+            }
+            // Drain any already-enqueued DiskArbitration callback on `daQueue` before releasing `box`.
+            queue.async { withExtendedLifetime(box) {} }
+        } catch {
+            queue.async { withExtendedLifetime(box) {} }
+            throw error
         }
-        guard let temp = DASessionCreate(kCFAllocatorDefault) else {
-            throw NSError(domain: "OpticalDriveMonitor", code: -1, userInfo: [NSLocalizedDescriptionKey: "DiskArbitration unavailable"])
+    }
+
+    /// Strips `/dev/r` or `/dev/` prefixes from a BSD device node (e.g., `/dev/disk4` -> `disk4`).
+    public nonisolated static func normalizedBSDName(from bsdName: String) -> String {
+        if bsdName.hasPrefix("/dev/r") {
+            return String(bsdName.dropFirst("/dev/r".count))
         }
-        // Critical: attach temporary session to daQueue so callbacks actually fire.
-        DASessionSetDispatchQueue(temp, daQueue)
-        return (temp, true)
+        if bsdName.hasPrefix("/dev/") {
+            return String(bsdName.dropFirst("/dev/".count))
+        }
+        return bsdName
     }
 
     /// Normalizes a BSD partition slice (e.g. `disk4s1`, `/dev/disk4s2`) to its whole-disk BSD name (`disk4`).
     public nonisolated static func wholeDiskBSDName(from bsdName: String) -> String {
-        var name = bsdName
-        if name.hasPrefix("/dev/r") {
-            name = String(name.dropFirst("/dev/r".count))
-        } else if name.hasPrefix("/dev/") {
-            name = String(name.dropFirst("/dev/".count))
-        }
+        let name = normalizedBSDName(from: bsdName)
         guard name.hasPrefix("disk") else { return name }
         let suffix = name.dropFirst(4)
         if let sliceIdx = suffix.firstIndex(of: "s") {
@@ -187,13 +242,14 @@ public final class OpticalDriveMonitor: ObservableObject {
         _ payload: OpticalDiskEventPayload,
         to drivesByWholeDisk: inout [String: OpticalDrive]
     ) {
-        let wholeKey = wholeDiskBSDName(from: payload.bsdName)
-        let isSlice = (payload.bsdName != wholeKey)
+        let normalizedBSD = normalizedBSDName(from: payload.bsdName)
+        let wholeKey = wholeDiskBSDName(from: normalizedBSD)
+        let isSlice = (normalizedBSD != wholeKey)
 
         if payload.isRemoval {
             if isSlice, let existing = drivesByWholeDisk[wholeKey] {
-                // Partition unmounted while physical drive remains: clear mount metadata instead of duplicating.
-                if existing.mountPath != nil {
+                // Partition unmounted while physical drive remains: clear mount metadata if this slice owned it.
+                if existing.mountPath != nil && (existing.mountedBSDName == nil || existing.mountedBSDName == normalizedBSD) {
                     drivesByWholeDisk[wholeKey] = OpticalDrive(
                         id: wholeKey,
                         bsdName: wholeKey,
@@ -203,7 +259,8 @@ public final class OpticalDriveMonitor: ObservableObject {
                         mountPath: nil,
                         volumeName: nil,
                         mediaType: .blankDisc,
-                        isEjectable: existing.isEjectable
+                        isEjectable: existing.isEjectable,
+                        mountedBSDName: nil
                     )
                 }
             } else {
@@ -216,33 +273,67 @@ public final class OpticalDriveMonitor: ObservableObject {
         if DriveSessionCoordinator.isVirtualDiskImage(
             ioRegistryClass: payload.mediaKind,
             deviceModel: payload.model,
-            protocolName: payload.protocolName
+            protocolName: payload.protocolName,
+            devicePath: payload.devicePath
         ) {
             return
         }
 
-        let opticalByKind = isOpticalMediaKind(payload.mediaKind)
-        let detectedMediaType = payload.preclassifiedMediaType
-        let isOpticalVolume = detectedMediaType == .uhdBluRay || detectedMediaType == .bluRay || detectedMediaType == .dvdVideo
-        guard opticalByKind || isOpticalVolume else {
+        // Only physical optical media kinds may register as optical drives.
+        guard isOpticalMediaKind(payload.mediaKind) else {
             return
         }
 
         let existing = drivesByWholeDisk[wholeKey]
+        let detectedMediaType = payload.preclassifiedMediaType
         let mergedVendor = payload.vendor.isEmpty ? (existing?.vendor ?? "") : payload.vendor
         let mergedModel = payload.model.isEmpty ? (existing?.model ?? "") : payload.model
         let mergedRevision = payload.firmwareRevision ?? existing?.firmwareRevision
 
-        // Never let an unmounted whole-disk notification clobber an already-mounted slice's volume metadata.
-        let mergedMountPath = payload.mountPath ?? (isSlice ? nil : existing?.mountPath)
-        let mergedVolumeName = payload.volumeName ?? (isSlice ? nil : existing?.volumeName)
+        let mergedMountPath: String?
+        let mergedVolumeName: String?
         let mergedMediaType: MediaType
-        if payload.mountPath != nil {
+        let mergedMountedBSD: String?
+
+        if let newMountPath = payload.mountPath {
+            mergedMountPath = newMountPath
+            mergedVolumeName = payload.volumeName
             mergedMediaType = detectedMediaType
-        } else if let existing, existing.mountPath != nil, !isSlice {
-            mergedMediaType = existing.mediaType
+            mergedMountedBSD = normalizedBSD
+        } else if !isSlice {
+            // Whole-disk notification with `mountPath == nil`:
+            // - Preserve metadata ONLY if a separate partition slice (e.g. `disk4s1`) currently owns the mount.
+            // - Otherwise (whole-disk UDF unmounted via DADiskUnmount), clear mount metadata and reset to `.blankDisc`.
+            let hasActiveSliceMount = (existing?.mountPath != nil)
+                && (existing?.mountedBSDName != nil)
+                && (existing?.mountedBSDName != wholeKey)
+            if hasActiveSliceMount, let existing {
+                mergedMountPath = existing.mountPath
+                mergedVolumeName = existing.volumeName
+                mergedMediaType = existing.mediaType
+                mergedMountedBSD = existing.mountedBSDName
+            } else {
+                mergedMountPath = nil
+                mergedVolumeName = nil
+                mergedMediaType = detectedMediaType == .unknown ? .blankDisc : detectedMediaType
+                mergedMountedBSD = nil
+            }
         } else {
-            mergedMediaType = detectedMediaType == .unknown ? .blankDisc : detectedMediaType
+            // Slice notification with `mountPath == nil`: clear mount only if this slice (or unknown owner) owned it.
+            let ownedByOtherNode = (existing?.mountPath != nil)
+                && (existing?.mountedBSDName != nil)
+                && (existing?.mountedBSDName != normalizedBSD)
+            if ownedByOtherNode, let existing {
+                mergedMountPath = existing.mountPath
+                mergedVolumeName = existing.volumeName
+                mergedMediaType = existing.mediaType
+                mergedMountedBSD = existing.mountedBSDName
+            } else {
+                mergedMountPath = nil
+                mergedVolumeName = nil
+                mergedMediaType = detectedMediaType == .unknown ? .blankDisc : detectedMediaType
+                mergedMountedBSD = nil
+            }
         }
 
         drivesByWholeDisk[wholeKey] = OpticalDrive(
@@ -254,7 +345,8 @@ public final class OpticalDriveMonitor: ObservableObject {
             mountPath: mergedMountPath,
             volumeName: mergedVolumeName,
             mediaType: mergedMediaType,
-            isEjectable: payload.isEjectable
+            isEjectable: payload.isEjectable,
+            mountedBSDName: mergedMountedBSD
         )
     }
 
@@ -345,10 +437,43 @@ private final class OpticalMonitorBox: @unchecked Sendable {
     }
 }
 
-private final class DADissenterContinuationBox {
-    let continuation: CheckedContinuation<Void, Error>
-    init(continuation: CheckedContinuation<Void, Error>) {
+private final class DADissenterContinuationBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var session: DASession?
+    private var timeoutItem: DispatchWorkItem?
+
+    func install(continuation: CheckedContinuation<Void, Error>) {
+        lock.lock()
         self.continuation = continuation
+        lock.unlock()
+    }
+
+    func attach(session: DASession, timeoutItem: DispatchWorkItem) {
+        lock.lock()
+        self.session = session
+        self.timeoutItem = timeoutItem
+        lock.unlock()
+    }
+
+    func complete(_ result: Result<Void, Error>) {
+        lock.lock()
+        guard let cont = continuation else {
+            lock.unlock()
+            return
+        }
+        continuation = nil
+        let item = timeoutItem
+        timeoutItem = nil
+        let sess = session
+        session = nil
+        lock.unlock()
+
+        item?.cancel()
+        if let sess {
+            DASessionSetDispatchQueue(sess, nil)
+        }
+        cont.resume(with: result)
     }
 }
 
@@ -372,6 +497,7 @@ private func dispatchOpticalDiskEvent(disk: DADisk, context: UnsafeMutableRawPoi
     let box = Unmanaged<OpticalMonitorBox>.fromOpaque(context).takeUnretainedValue()
 
     let mediaKind = rawDescription[kDADiskDescriptionMediaKindKey as String] as? String
+    let devicePath = rawDescription[kDADiskDescriptionDevicePathKey as String] as? String
     let model = (rawDescription[kDADiskDescriptionDeviceModelKey as String] as? String)?
         .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     let vendor = (rawDescription[kDADiskDescriptionDeviceVendorKey as String] as? String)?
@@ -383,12 +509,24 @@ private func dispatchOpticalDiskEvent(disk: DADisk, context: UnsafeMutableRawPoi
     let volumeName = rawDescription[kDADiskDescriptionVolumeNameKey as String] as? String
     let isEjectable = (rawDescription[kDADiskDescriptionMediaEjectableKey as String] as? Bool) ?? true
 
-    // Perform synchronous optical disc filesystem classification OFF @MainActor (on daQueue).
+    // Perform synchronous optical disc filesystem classification OFF @MainActor (on daQueue),
+    // and ONLY after confirming this is a physical optical media kind (never touching APFS/USB/network volumes).
     var preclassified: MediaType = .unknown
     if !isRemoval {
+        guard !DriveSessionCoordinator.isVirtualDiskImage(
+            ioRegistryClass: mediaKind,
+            deviceModel: model,
+            protocolName: proto,
+            devicePath: devicePath
+        ) else {
+            return
+        }
+        guard OpticalDriveMonitor.isOpticalMediaKind(mediaKind) else {
+            return
+        }
         if let mountURL {
             preclassified = OpticalDriveMonitor.classifyMedia(at: mountURL)
-        } else if OpticalDriveMonitor.isOpticalMediaKind(mediaKind) {
+        } else {
             preclassified = .blankDisc
         }
     }
@@ -404,7 +542,8 @@ private func dispatchOpticalDiskEvent(disk: DADisk, context: UnsafeMutableRawPoi
         mountPath: mountURL?.path,
         volumeName: volumeName,
         isEjectable: isEjectable,
-        preclassifiedMediaType: preclassified
+        preclassifiedMediaType: preclassified,
+        devicePath: devicePath
     )
     box.deliver(payload)
 }
@@ -419,12 +558,12 @@ private func opticalDiskEjectCallback(_ disk: DADisk, _ dissenter: DADissenter?,
 
 private func resolveDissenterCallback(dissenter: DADissenter?, context: UnsafeMutableRawPointer?, verb: String) {
     guard let context else { return }
-    let box = Unmanaged<DADissenterContinuationBox>.fromOpaque(context).takeRetainedValue()
+    let box = Unmanaged<DADissenterContinuationBox>.fromOpaque(context).takeUnretainedValue()
     if let dissenter {
         let status = DADissenterGetStatus(dissenter)
         let reason = (DADissenterGetStatusString(dissenter) as String?) ?? "\(verb) blocked (status \(status))"
-        box.continuation.resume(throwing: NSError(domain: "OpticalDriveMonitor", code: Int(status), userInfo: [NSLocalizedDescriptionKey: reason]))
+        box.complete(.failure(NSError(domain: "OpticalDriveMonitor", code: Int(status), userInfo: [NSLocalizedDescriptionKey: reason])))
     } else {
-        box.continuation.resume(returning: ())
+        box.complete(.success(()))
     }
 }

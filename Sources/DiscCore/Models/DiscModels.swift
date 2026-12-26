@@ -82,6 +82,8 @@ public struct OpticalDrive: Sendable, Codable, Equatable, Identifiable {
     public let volumeName: String?
     public let mediaType: MediaType
     public let isEjectable: Bool
+    /// Normalized BSD node that owns the active `mountPath` (e.g., `"disk4"` for whole-disk UDF or `"disk4s1"` for a slice).
+    public let mountedBSDName: String?
 
     public init(
         id: String,
@@ -92,7 +94,8 @@ public struct OpticalDrive: Sendable, Codable, Equatable, Identifiable {
         mountPath: String? = nil,
         volumeName: String? = nil,
         mediaType: MediaType = .unknown,
-        isEjectable: Bool = true
+        isEjectable: Bool = true,
+        mountedBSDName: String? = nil
     ) {
         self.id = id
         self.bsdName = bsdName
@@ -103,6 +106,7 @@ public struct OpticalDrive: Sendable, Codable, Equatable, Identifiable {
         self.volumeName = volumeName
         self.mediaType = mediaType
         self.isEjectable = isEjectable
+        self.mountedBSDName = mountedBSDName
     }
 
     public var displayTitle: String {
@@ -154,10 +158,19 @@ public struct DiscMetadata: Sendable, Codable, Equatable {
 public struct PlaylistClip: Sendable, Codable, Equatable {
     public let clipID: String
     public let durationSeconds: Double
+    public let inTimeSeconds: Double
+    public let outTimeSeconds: Double
 
-    public init(clipID: String, durationSeconds: Double) {
+    public init(
+        clipID: String,
+        durationSeconds: Double,
+        inTimeSeconds: Double = 0,
+        outTimeSeconds: Double = 0
+    ) {
         self.clipID = clipID
         self.durationSeconds = durationSeconds
+        self.inTimeSeconds = inTimeSeconds
+        self.outTimeSeconds = outTimeSeconds
     }
 }
 

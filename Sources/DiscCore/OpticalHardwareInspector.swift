@@ -57,16 +57,103 @@ public enum OpticalHardwareInspector {
         }
     }
 
-    /// Detects the active Java major version via `java -version` with a short timeout (deadlock-free).
-    public static func probeJavaMajorVersion(timeoutSeconds: TimeInterval = 4.0) async -> Int? {
+    /// Probes the active Java runtime by resolving `JAVA_HOME` (or `/usr/libexec/java_home`),
+    /// parsing its major version, and verifying its real `libjvm.dylib` / `java` binary Mach-O architectures.
+    public static func probeJavaRuntime(
+        timeoutSeconds: TimeInterval = 4.0,
+        environment: [String: String] = ProcessRunner.environmentSnapshot()
+    ) async -> JavaRuntimeInfo? {
+        let fm = FileManager.default
+        var resolvedHome: String?
+
+        if let envHome = environment["JAVA_HOME"], !envHome.isEmpty {
+            let trimmed = envHome.hasSuffix("/") && envHome.count > 1 ? String(envHome.dropLast()) : envHome
+            if fm.isExecutableFile(atPath: "\(trimmed)/bin/java") {
+                resolvedHome = trimmed
+            }
+        }
+
+        if resolvedHome == nil && fm.isExecutableFile(atPath: "/usr/libexec/java_home") {
+            let homeResult = await ProcessRunner.runCapture(
+                executable: "/usr/libexec/java_home",
+                arguments: [],
+                timeoutSeconds: min(timeoutSeconds, 2.0),
+                mergeStderr: false
+            )
+            if homeResult.launchError == nil, !homeResult.timedOut, homeResult.exitCode == 0 {
+                let candidate = homeResult.outputString.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty, fm.isExecutableFile(atPath: "\(candidate)/bin/java") {
+                    resolvedHome = candidate
+                }
+            }
+        }
+
+        let javaExecutable = resolvedHome.map { "\($0)/bin/java" } ?? "/usr/bin/java"
+        guard fm.isExecutableFile(atPath: javaExecutable) else {
+            return nil
+        }
+
         let result = await ProcessRunner.runCapture(
-            executable: "/usr/bin/java",
+            executable: javaExecutable,
             arguments: ["-version"],
             timeoutSeconds: timeoutSeconds
         )
-        guard result.launchError == nil, !result.timedOut else {
+        guard result.launchError == nil, !result.timedOut, result.exitCode == 0 else {
             return nil
         }
-        return EnvironmentDoctor.parseJavaMajorVersion(from: result.outputString)
+        guard let major = EnvironmentDoctor.parseJavaMajorVersion(from: result.outputString) else {
+            return nil
+        }
+
+        // Prefer inspecting the actual in-process `libjvm.dylib` that `libbluray` dlopens;
+        // fall back to the resolved `java` binary.
+        let archTargetPath: String
+        if let home = resolvedHome {
+            let serverJVM = "\(home)/lib/server/libjvm.dylib"
+            let jreJVM = "\(home)/jre/lib/server/libjvm.dylib"
+            if fm.fileExists(atPath: serverJVM) {
+                archTargetPath = serverJVM
+            } else if fm.fileExists(atPath: jreJVM) {
+                archTargetPath = jreJVM
+            } else {
+                archTargetPath = javaExecutable
+            }
+        } else {
+            archTargetPath = javaExecutable
+        }
+
+        let archs = MachOInspector.architectures(atPath: archTargetPath)
+        return JavaRuntimeInfo(
+            majorVersion: major,
+            executablePath: javaExecutable,
+            architectures: archs
+        )
+    }
+
+    /// Detects the active Java major version via `probeJavaRuntime()` (deadlock-free).
+    public static func probeJavaMajorVersion(timeoutSeconds: TimeInterval = 4.0) async -> Int? {
+        await probeJavaRuntime(timeoutSeconds: timeoutSeconds)?.majorVersion
+    }
+}
+
+/// Discovered Java runtime version and Mach-O architecture metadata for BD-J readiness.
+public struct JavaRuntimeInfo: Sendable, Codable, Equatable {
+    public let majorVersion: Int
+    public let executablePath: String
+    public let architectures: Set<MachOArchitecture>
+
+    public init(
+        majorVersion: Int,
+        executablePath: String,
+        architectures: Set<MachOArchitecture>
+    ) {
+        self.majorVersion = majorVersion
+        self.executablePath = executablePath
+        self.architectures = architectures
+    }
+
+    /// True when the resolved JDK binary (`libjvm.dylib` / `java`) contains an Apple Silicon `arm64` slice.
+    public var isArm64: Bool {
+        architectures.contains(.arm64)
     }
 }

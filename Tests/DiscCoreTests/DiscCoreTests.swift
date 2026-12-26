@@ -244,6 +244,10 @@ final class DiscCoreTests: XCTestCase {
 
         XCTAssertEqual(EnvironmentDoctor.evaluateBDJJavaVersion(17).severity, .ok)
         XCTAssertEqual(EnvironmentDoctor.evaluateBDJJavaVersion(11).severity, .ok)
+        XCTAssertEqual(EnvironmentDoctor.evaluateBDJJavaVersion(8).severity, .warning)
+        XCTAssertEqual(EnvironmentDoctor.evaluateBDJJavaVersion(17, architectures: [.arm64]).severity, .ok)
+        XCTAssertEqual(EnvironmentDoctor.evaluateBDJJavaVersion(17, architectures: [.x86_64]).severity, .error)
+        XCTAssertEqual(EnvironmentDoctor.evaluateBDJJavaVersion(17, architectures: []).severity, .error)
         XCTAssertEqual(EnvironmentDoctor.evaluateBDJJavaVersion(24).severity, .error)
         XCTAssertEqual(EnvironmentDoctor.evaluateBDJJavaVersion(25).severity, .error)
         XCTAssertEqual(EnvironmentDoctor.evaluateBDJJavaVersion(nil).severity, .info)
@@ -266,6 +270,11 @@ final class DiscCoreTests: XCTestCase {
         XCTAssertEqual(id1, id2)
         XCTAssertEqual(id1.count, 64)
 
+        // Direct BDMV/ subdirectory selection normalizes to the same fingerprint as the parent disc root.
+        let bdmvSubdir = tempRoot.appendingPathComponent("BDMV", isDirectory: true)
+        XCTAssertEqual(DiscInspector.normalizedDiscRootURL(for: bdmvSubdir).path, tempRoot.standardizedFileURL.path)
+        XCTAssertEqual(DiscBookmarkStore.computeFingerprint(for: bdmvSubdir), id1)
+
         let storeURL = tempRoot.appendingPathComponent("bookmarks.json")
         let store = DiscBookmarkStore(storageURL: storeURL)
         let saved = DiscBookmark(
@@ -281,6 +290,310 @@ final class DiscCoreTests: XCTestCase {
         XCTAssertEqual(loaded?.playlistID, 1)
         XCTAssertEqual(loaded?.positionSeconds, 1423.5)
         XCTAssertEqual(loaded?.subtitleDelaySeconds, -0.25)
+    }
+
+    // MARK: - P0/P1 Regression Tests (ProcessRunner, BDJ, DecryptionBridge, OpticalDriveMonitor, PlaylistClassifier, BDMT, ISO)
+
+    func testProcessRunnerSeparateStderrAndStreamingSafety() async {
+        let capture = await ProcessRunner.runCapture(
+            executable: "/bin/sh",
+            arguments: ["-c", "echo STDOUT_ONLY; echo STDERR_ONLY >&2"],
+            timeoutSeconds: 5.0,
+            mergeStderr: false
+        )
+        XCTAssertNil(capture.launchError)
+        XCTAssertEqual(capture.exitCode, 0)
+        XCTAssertEqual(capture.outputString.trimmingCharacters(in: .whitespacesAndNewlines), "STDOUT_ONLY")
+        XCTAssertEqual(capture.stderrString.trimmingCharacters(in: .whitespacesAndNewlines), "STDERR_ONLY")
+
+        // Streaming timeout must promptly kill hung child and report timedOut == true.
+        let timeoutStart = Date()
+        let timeoutResult = await ProcessRunner.runStreaming(
+            executable: "/bin/sleep",
+            arguments: ["10"],
+            timeoutSeconds: 0.3
+        ) { _ in }
+        XCTAssertTrue(timeoutResult.timedOut)
+        XCTAssertLessThan(Date().timeIntervalSince(timeoutStart), 4.0)
+
+        // Grandchild keeping stdout FD open must not cause runStreaming to hang indefinitely.
+        let grandchildStart = Date()
+        let grandchildResult = await ProcessRunner.runStreaming(
+            executable: "/bin/sh",
+            arguments: ["-c", "echo PARENT_DONE; (sleep 3) &"]
+        ) { _ in }
+        XCTAssertEqual(grandchildResult.exitCode, 0)
+        XCTAssertLessThan(Date().timeIntervalSince(grandchildStart), 2.5)
+
+        // Cancellation handle must escalate SIGTERM -> SIGKILL when child ignores SIGTERM.
+        let cancelHandle = ProcessCancellationHandle()
+        let cancelStart = Date()
+        Task {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            cancelHandle.cancel()
+        }
+        let cancelResult = await ProcessRunner.runStreaming(
+            executable: "/bin/sh",
+            arguments: ["-c", "trap '' TERM; echo IGNORING_TERM; sleep 6"],
+            cancellation: cancelHandle
+        ) { _ in }
+        XCTAssertTrue(cancelHandle.isCancelled)
+        XCTAssertNotEqual(cancelResult.exitCode, 0)
+        XCTAssertLessThan(Date().timeIntervalSince(cancelStart), 5.0)
+    }
+
+    @MainActor
+    func testDecryptionBridgeArm64ValidationGuardsExistingDylibs() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer {
+            DecryptionBridge(backend: .none).applyToProcess()
+            try? FileManager.default.removeItem(at: tmpDir)
+        }
+
+        let arm64Dylib = tmpDir.appendingPathComponent("libgood.dylib")
+        let x86Dylib = tmpDir.appendingPathComponent("libbad_x86.dylib")
+        try Data([0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0x00, 0x00, 0x01]).write(to: arm64Dylib)
+        try Data([0xCF, 0xFA, 0xED, 0xFE, 0x07, 0x00, 0x00, 0x01]).write(to: x86Dylib)
+
+        let goodBridge = DecryptionBridge(backend: .makeMKV, makeMKVLibraryPath: arm64Dylib.path)
+        XCTAssertTrue(goodBridge.validateArm64())
+        goodBridge.applyToProcess()
+        XCTAssertEqual(ProcessRunner.environmentSnapshot()["LIBAACS_PATH"], DecryptionBridge.stripDylibSuffix(arm64Dylib.path))
+
+        let badBridge = DecryptionBridge(backend: .makeMKV, makeMKVLibraryPath: x86Dylib.path)
+        XCTAssertFalse(badBridge.validateArm64())
+        badBridge.applyToProcess()
+        XCTAssertNil(ProcessRunner.environmentSnapshot()["LIBAACS_PATH"], "Existing x86_64-only dylib must not be bridged")
+    }
+
+    func testBDJEnvironmentBridgeRequiresSameDirectoryAndSinglePathCP() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let dirA = root.appendingPathComponent("dirA", isDirectory: true)
+        let dirB = root.appendingPathComponent("dirB", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Split across two directories must NEVER report complete.
+        try Data().write(to: dirA.appendingPathComponent("libbluray-j2se-1.3.4.jar"))
+        try Data().write(to: dirB.appendingPathComponent("libbluray-awt-j2se-1.4.0.jar"))
+        let splitBridge = BDJEnvironmentBridge(searchDirectories: [dirA.path, dirB.path])
+        let splitStatus = splitBridge.discoverJars()
+        XCTAssertFalse(splitStatus.isComplete)
+        XCTAssertNil(splitStatus.libblurayCPPath)
+        XCTAssertNil(splitStatus.classpath)
+
+        // Co-located pair in dirB -> single-path LIBBLURAY_CP (j2seJarPath, zero ':').
+        try Data().write(to: dirB.appendingPathComponent("libbluray-j2se-1.4.0.jar"))
+        let completeStatus = splitBridge.discoverJars()
+        XCTAssertTrue(completeStatus.isComplete)
+        XCTAssertEqual(completeStatus.libblurayCPPath, "\(dirB.path)/libbluray-j2se-1.4.0.jar")
+        XCTAssertEqual(completeStatus.classpath, "\(dirB.path)/libbluray-j2se-1.4.0.jar")
+        XCTAssertFalse(completeStatus.libblurayCPPath?.contains(":") ?? true)
+    }
+
+    func testOpticalDriveMonitorWholeDiskUDFUnmountAndVirtualImageFiltering() {
+        XCTAssertTrue(DriveSessionCoordinator.isVirtualDiskImage(protocolName: "Virtual Interface"))
+        XCTAssertTrue(DriveSessionCoordinator.isVirtualDiskImage(devicePath: "IOService:/AppleARMPE/AppleDiskImageController/AppleDiskImageDevice"))
+
+        var table: [String: OpticalDrive] = [:]
+
+        // Non-optical volume with BDMV preclassification must be rejected.
+        OpticalDriveMonitor.applyEvent(
+            OpticalDiskEventPayload(
+                bsdName: "disk3s1",
+                isRemoval: false,
+                mediaKind: "IOMedia",
+                vendor: "Samsung",
+                model: "Portable SSD",
+                mountPath: "/Volumes/SSD_BACKUP",
+                volumeName: "SSD_BACKUP",
+                preclassifiedMediaType: .bluRay
+            ),
+            to: &table
+        )
+        XCTAssertTrue(table.isEmpty, "Non-optical volumes must never enter optical drives table")
+
+        // DiskImages2 Virtual Interface staging DMG must be rejected even if mediaKind is spoofed.
+        OpticalDriveMonitor.applyEvent(
+            OpticalDiskEventPayload(
+                bsdName: "disk9",
+                isRemoval: false,
+                mediaKind: "IOBDMedia",
+                protocolName: "Virtual Interface",
+                mountPath: "/Volumes/STAGING_BD",
+                preclassifiedMediaType: .bluRay
+            ),
+            to: &table
+        )
+        XCTAssertTrue(table.isEmpty)
+
+        // Whole-disk UDF mount with `/dev/` prefix normalizes cleanly (`isSlice == false`).
+        OpticalDriveMonitor.applyEvent(
+            OpticalDiskEventPayload(
+                bsdName: "/dev/disk4",
+                isRemoval: false,
+                mediaKind: "IOBDMedia",
+                vendor: "PIONEER",
+                model: "BDR-XD08U",
+                mountPath: "/Volumes/BD_UDF",
+                volumeName: "BD_UDF",
+                preclassifiedMediaType: .bluRay
+            ),
+            to: &table
+        )
+        XCTAssertEqual(table["disk4"]?.mountPath, "/Volumes/BD_UDF")
+        XCTAssertEqual(table["disk4"]?.mountedBSDName, "disk4")
+
+        // Whole-disk UDF unmount (non-removal update with mountPath == nil) must clear stale mount metadata.
+        OpticalDriveMonitor.applyEvent(
+            OpticalDiskEventPayload(
+                bsdName: "disk4",
+                isRemoval: false,
+                mediaKind: "IOBDMedia",
+                vendor: "PIONEER",
+                model: "BDR-XD08U",
+                mountPath: nil,
+                volumeName: nil,
+                preclassifiedMediaType: .blankDisc
+            ),
+            to: &table
+        )
+        XCTAssertEqual(table.count, 1)
+        XCTAssertNil(table["disk4"]?.mountPath)
+        XCTAssertNil(table["disk4"]?.volumeName)
+        XCTAssertEqual(table["disk4"]?.mediaType, .blankDisc)
+    }
+
+    func testPlaylistClassifierSharedM2TSInTimesAndSeamlessBranchingExtendedCut() {
+        // 1. Equal-length episodes sharing one .m2ts with distinct inTimeSeconds must not collide.
+        let ep1 = PlaylistTitle(
+            playlistID: 1,
+            durationSeconds: 24 * 60,
+            clips: [PlaylistClip(clipID: "00001", durationSeconds: 24 * 60, inTimeSeconds: 0, outTimeSeconds: 24 * 60)]
+        )
+        let ep2 = PlaylistTitle(
+            playlistID: 2,
+            durationSeconds: 24 * 60,
+            clips: [PlaylistClip(clipID: "00001", durationSeconds: 24 * 60, inTimeSeconds: 24 * 60, outTimeSeconds: 48 * 60)]
+        )
+        let playAll = PlaylistTitle(
+            playlistID: 0,
+            durationSeconds: 48 * 60,
+            clips: [
+                PlaylistClip(clipID: "00001", durationSeconds: 24 * 60, inTimeSeconds: 0, outTimeSeconds: 24 * 60),
+                PlaylistClip(clipID: "00001", durationSeconds: 24 * 60, inTimeSeconds: 24 * 60, outTimeSeconds: 48 * 60)
+            ]
+        )
+        let (epClassified, epScreenPass) = PlaylistClassifier.classify([playAll, ep1, ep2])
+        XCTAssertFalse(epScreenPass)
+        XCTAssertEqual(epClassified.count, 3, "Episodes sharing one .m2ts at different in_time must stay distinct")
+        let epByID = Dictionary(uniqueKeysWithValues: epClassified.map { ($0.playlistID, $0) })
+        XCTAssertEqual(epByID[0]?.category, .playAll)
+        XCTAssertEqual(epByID[1]?.category, .episode)
+        XCTAssertEqual(epByID[2]?.category, .episode)
+
+        // 2. Seamless-branching Extended Cut supersetting overlapping alternate cuts must be .mainFeature, NOT .playAll.
+        let theatrical = PlaylistTitle(
+            playlistID: 10,
+            durationSeconds: 110 * 60,
+            clips: [
+                PlaylistClip(clipID: "00001", durationSeconds: 40 * 60),
+                PlaylistClip(clipID: "00002", durationSeconds: 30 * 60),
+                PlaylistClip(clipID: "00003", durationSeconds: 10 * 60),
+                PlaylistClip(clipID: "00005", durationSeconds: 30 * 60)
+            ]
+        )
+        let directors = PlaylistTitle(
+            playlistID: 11,
+            durationSeconds: 115 * 60,
+            clips: [
+                PlaylistClip(clipID: "00001", durationSeconds: 40 * 60),
+                PlaylistClip(clipID: "00002", durationSeconds: 30 * 60),
+                PlaylistClip(clipID: "00004", durationSeconds: 15 * 60),
+                PlaylistClip(clipID: "00005", durationSeconds: 30 * 60)
+            ]
+        )
+        let extended = PlaylistTitle(
+            playlistID: 12,
+            durationSeconds: 125 * 60,
+            clips: [
+                PlaylistClip(clipID: "00001", durationSeconds: 40 * 60),
+                PlaylistClip(clipID: "00002", durationSeconds: 30 * 60),
+                PlaylistClip(clipID: "00003", durationSeconds: 10 * 60),
+                PlaylistClip(clipID: "00004", durationSeconds: 15 * 60),
+                PlaylistClip(clipID: "00005", durationSeconds: 30 * 60)
+            ]
+        )
+        let (cutClassified, _) = PlaylistClassifier.classify([theatrical, directors, extended])
+        let cutByID = Dictionary(uniqueKeysWithValues: cutClassified.map { ($0.playlistID, $0) })
+        XCTAssertEqual(cutByID[12]?.category, .mainFeature)
+        XCTAssertNotEqual(cutByID[12]?.category, .playAll)
+        XCTAssertNotEqual(cutByID[10]?.category, .episode)
+        XCTAssertNotEqual(cutByID[11]?.category, .episode)
+    }
+
+    func testDiscInspectorISODetectionAndISOFingerprint() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let dvdISO = tmpDir.appendingPathComponent("movie_dvd.iso")
+        var dvdBytes = Data(repeating: 0, count: 4096)
+        dvdBytes.append(Data("VIDEO_TS".utf8))
+        dvdBytes.append(Data(repeating: 0x11, count: 140_000))
+        try dvdBytes.write(to: dvdISO)
+        XCTAssertEqual(DiscInspector.detectISOMediaType(at: dvdISO), .dvdVideo)
+
+        let fp1 = try XCTUnwrap(DiscBookmarkStore.computeFingerprint(for: dvdISO))
+        XCTAssertEqual(fp1.count, 64)
+        XCTAssertEqual(DiscBookmarkStore.computeFingerprint(for: dvdISO), fp1)
+
+        // Modifying tail bytes must alter the ISO fingerprint.
+        dvdBytes[dvdBytes.count - 1] ^= 0xFF
+        try dvdBytes.write(to: dvdISO)
+        XCTAssertNotEqual(DiscBookmarkStore.computeFingerprint(for: dvdISO), fp1)
+
+        let bdISO = tmpDir.appendingPathComponent("anime_bd.iso")
+        try Data("...BDMV...INDX0300...".utf8).write(to: bdISO)
+        XCTAssertEqual(DiscInspector.detectISOMediaType(at: bdISO), .uhdBluRay)
+    }
+
+    func testBDMTParserBlocksPathTraversalSymlinkEscapeAndOversizedXML() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let metaDir = tmpRoot.appendingPathComponent("BDMV/META/DL", isDirectory: true)
+        try FileManager.default.createDirectory(at: metaDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let outsideSecret = tmpRoot.appendingPathComponent("secret.jpg")
+        try Data("SECRET".utf8).write(to: outsideSecret)
+        let safeCover = metaDir.appendingPathComponent("safe.jpg")
+        try Data("SAFE".utf8).write(to: safeCover)
+        let escapingSymlink = metaDir.appendingPathComponent("escape.jpg")
+        try FileManager.default.createSymbolicLink(at: escapingSymlink, withDestinationURL: outsideSecret)
+
+        let xml = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <disclib xmlns="urn:BDA:bdmv;disclib">
+          <di:discinfo xmlns:di="urn:BDA:bdmv;discinfo">
+            <di:title><di:name>Security Test</di:name></di:title>
+            <di:description>
+              <di:thumbnail href="../../secret.jpg"/>
+              <di:thumbnail href="/etc/passwd"/>
+              <di:thumbnail href="escape.jpg"/>
+              <di:thumbnail href="safe.jpg"/>
+            </di:description>
+          </di:discinfo>
+        </disclib>
+        """
+        let parsed = try XCTUnwrap(BDMTParser().parse(data: Data(xml.utf8), languageCode: "jpn", metaDirectory: metaDir))
+        XCTAssertEqual(parsed.thumbnails.count, 1)
+        XCTAssertEqual(parsed.thumbnails.first?.filename, "safe.jpg")
+
+        // Oversized XML (> maxXMLBytes) must be rejected.
+        let oversized = Data(repeating: 0x20, count: BDMTParser.maxXMLBytes + 16)
+        XCTAssertNil(BDMTParser().parse(data: oversized, languageCode: "jpn", metaDirectory: metaDir))
     }
 
     // MARK: - PlayerEngine & DiscTools Rules

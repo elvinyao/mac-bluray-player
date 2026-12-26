@@ -30,9 +30,15 @@ public struct SemanticVersion: Sendable, Codable, Equatable, Comparable, CustomS
     }
 
     public static func parse(_ raw: String) -> SemanticVersion? {
-        let cleaned = raw.split(separator: "_").first.map(String.init) ?? raw
-        let parts = cleaned.split(separator: ".").compactMap { Int($0) }
-        guard parts.count >= 2 else { return nil }
+        let withoutRev = raw.split(separator: "_").first.map(String.init) ?? raw
+        let core = withoutRev.split(separator: "-").first.map(String.init) ?? withoutRev
+        let rawParts = core.split(separator: ".")
+        guard rawParts.count >= 2 else { return nil }
+        var parts: [Int] = []
+        for part in rawParts {
+            guard let val = Int(part) else { return nil }
+            parts.append(val)
+        }
         return SemanticVersion(
             major: parts[0],
             minor: parts[1],
@@ -139,18 +145,20 @@ public enum MachOInspector {
     }
 
     private static func readUInt32LE(_ data: Data, offset: Int) -> UInt32 {
-        let b0 = UInt32(data[offset])
-        let b1 = UInt32(data[offset + 1]) << 8
-        let b2 = UInt32(data[offset + 2]) << 16
-        let b3 = UInt32(data[offset + 3]) << 24
+        let base = data.startIndex + offset
+        let b0 = UInt32(data[base])
+        let b1 = UInt32(data[base + 1]) << 8
+        let b2 = UInt32(data[base + 2]) << 16
+        let b3 = UInt32(data[base + 3]) << 24
         return b0 | b1 | b2 | b3
     }
 
     private static func readUInt32BE(_ data: Data, offset: Int) -> UInt32 {
-        let b0 = UInt32(data[offset]) << 24
-        let b1 = UInt32(data[offset + 1]) << 16
-        let b2 = UInt32(data[offset + 2]) << 8
-        let b3 = UInt32(data[offset + 3])
+        let base = data.startIndex + offset
+        let b0 = UInt32(data[base]) << 24
+        let b1 = UInt32(data[base + 1]) << 16
+        let b2 = UInt32(data[base + 2]) << 8
+        let b3 = UInt32(data[base + 3])
         return b0 | b1 | b2 | b3
     }
 }

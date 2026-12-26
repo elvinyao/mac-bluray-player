@@ -31,6 +31,15 @@ final class Phase2DoctorTests: XCTestCase {
         fatBytes += [0x01, 0x00, 0x00, 0x0C] + Array(repeating: 0, count: 16)
 
         XCTAssertEqual(MachOInspector.architectures(fromHeaderData: Data(fatBytes)), [.arm64, .x86_64])
+
+        // Non-zero-based Data slice must index relative to data.startIndex without trapping.
+        let prefixed = Data([0xAA, 0xBB, 0xCC] + arm64Bytes)
+        let slice = prefixed.dropFirst(3)
+        XCTAssertEqual(slice.startIndex, 3)
+        XCTAssertEqual(MachOInspector.architectures(fromHeaderData: slice), [.arm64])
+
+        // Prerelease version strings must not misparse numeric suffixes as minor version.
+        XCTAssertEqual(SemanticVersion.parse("1.0-beta.2"), SemanticVersion(major: 1, minor: 0, patch: 0))
     }
 
     func testHomebrewLibAACSVersionAndArchEvaluation() {
@@ -44,6 +53,13 @@ final class Phase2DoctorTests: XCTestCase {
         let parsedOld = SemanticVersion.parse("0.11.1")
         XCTAssertEqual(EnvironmentDoctor.evaluateLibAACSVersion(parsedOld, architectures: [.arm64]).severity, .warning)
         XCTAssertEqual(EnvironmentDoctor.evaluateLibAACSVersion(parsed012, architectures: [.x86_64]).severity, .error)
+        // Fail-closed: empty/corrupt Mach-O architectures must NEVER report .ok.
+        XCTAssertEqual(EnvironmentDoctor.evaluateLibAACSVersion(parsed012, architectures: []).severity, .error)
+
+        let prefixes = EnvironmentDoctor.homebrewSearchPrefixes(environment: ["HOMEBREW_PREFIX": "/custom/brew"])
+        XCTAssertEqual(prefixes.first, "/custom/brew")
+        XCTAssertTrue(prefixes.contains("/opt/homebrew"))
+        XCTAssertTrue(prefixes.contains("/usr/local"))
 
         // Verify real Homebrew libaacs / libdvdcss installed on CI arm64 runner contain arm64 slice.
         if FileManager.default.fileExists(atPath: DecryptionBridge.defaultHomebrewAACS) {
@@ -60,6 +76,7 @@ final class Phase2DoctorTests: XCTestCase {
         | PK | 0x00000000000000000000000000000001
         | PK | 0x00000000000000000000000000000002
         | HC | 0xAABBCCDDEEFF
+        | DK | 0x11223344556677889900AABBCCDDEEFF
         0x1111111111111111111111111111111111111111 = TEST_DISC_JP | D | 2026-01-01 | V | 0x2222
         0x3333333333333333333333333333333333333333 = CONCERT_LIVE | D | 2026-02-01 | V | 0x4444
         """
@@ -67,6 +84,12 @@ final class Phase2DoctorTests: XCTestCase {
         XCTAssertEqual(counts.pk, 2)
         XCTAssertEqual(counts.hc, 1)
         XCTAssertEqual(counts.discs, 2)
+        let fullCounts = KeyDBInspector.parseKeyDBEntries(sample)
+        XCTAssertEqual(fullCounts.dk, 1)
+
+        // Device-key-only KEYDB must still report hasUsableKeys == true.
+        let dkOnly = KeyDBStatus(fileURL: nil, exists: true, deviceKeyCount: 1)
+        XCTAssertTrue(dkOnly.hasUsableKeys)
 
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
@@ -81,6 +104,28 @@ final class Phase2DoctorTests: XCTestCase {
         XCTAssertTrue(imported.hasUsableKeys)
         XCTAssertEqual(imported.discEntryCount, 2)
         XCTAssertEqual(imported.processingKeyCount, 2)
+        XCTAssertEqual(imported.deviceKeyCount, 1)
+
+        // Re-importing the already-installed destination file into itself must NOT destroy it.
+        let selfImported = try KeyDBInspector.importKeyDB(from: dst, destinationURL: dst)
+        XCTAssertTrue(selfImported.exists)
+        XCTAssertEqual(selfImported.discEntryCount, 2)
+
+        // Failed import from missing source must leave existing destination file intact.
+        let missingSrc = tmpDir.appendingPathComponent("does_not_exist.cfg")
+        XCTAssertThrowsError(try KeyDBInspector.importKeyDB(from: missingSrc, destinationURL: dst))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dst.path))
+
+        // Non-UTF-8 (ISO-Latin-1 / FindVUK) KEYDB file must decode via .isoLatin1 fallback.
+        let latin1URL = tmpDir.appendingPathComponent("latin1_KEYDB.cfg")
+        var latin1Bytes = Data("; Caf".utf8)
+        latin1Bytes.append(0xE9) // 'é' in ISO-8859-1 (invalid UTF-8)
+        latin1Bytes.append(Data("\n| DK | 0xAABBCCDD\n".utf8))
+        try latin1Bytes.write(to: latin1URL)
+        let latin1Status = KeyDBInspector.inspect(fileURL: latin1URL)
+        XCTAssertTrue(latin1Status.exists)
+        XCTAssertTrue(latin1Status.hasUsableKeys)
+        XCTAssertEqual(latin1Status.deviceKeyCount, 1)
     }
 
     // MARK: - MakeMKVRobotParser
@@ -98,6 +143,7 @@ final class Phase2DoctorTests: XCTestCase {
 
         let report = MakeMKVRobotParser.parse(output: output)
         XCTAssertTrue(report.isInstalled)
+        XCTAssertTrue(report.isHealthy)
         XCTAssertEqual(report.version, "v1.18.1")
         XCTAssertFalse(report.isEvaluationExpired)
         XCTAssertNil(report.errorSummary)
@@ -116,6 +162,7 @@ final class Phase2DoctorTests: XCTestCase {
 
         let report = MakeMKVRobotParser.parse(output: output)
         XCTAssertTrue(report.isEvaluationExpired)
+        XCTAssertFalse(report.isHealthy)
         XCTAssertNotNil(report.errorSummary)
         XCTAssertEqual(report.drives.count, 1)
         XCTAssertEqual(report.drives.first?.isStrictRPC2Mechanism, true)
@@ -123,10 +170,31 @@ final class Phase2DoctorTests: XCTestCase {
         XCTAssertTrue(report.drives.first?.uhdGuidance.contains("RPC-2") ?? false)
     }
 
-    func testMakeMKVRobotParserTimeout() {
-        let report = MakeMKVRobotParser.parse(output: "", timedOut: true)
-        XCTAssertTrue(report.timedOut)
-        XCTAssertNotNil(report.errorSummary)
+    func testMakeMKVRobotParserTimeoutCrashNotEnabledAndCSVEscapes() {
+        let timeoutReport = MakeMKVRobotParser.parse(output: "", timedOut: true)
+        XCTAssertTrue(timeoutReport.timedOut)
+        XCTAssertFalse(timeoutReport.isHealthy)
+        XCTAssertNotNil(timeoutReport.errorSummary)
+        XCTAssertFalse(EnvironmentDoctor.isMakeMKVActiveReady(libraryOK: true, probe: timeoutReport))
+
+        // Non-zero exit code / crash must populate errorSummary and mark unhealthy.
+        let crashedReport = MakeMKVRobotParser.parse(output: "", timedOut: false, exitCode: 139)
+        XCTAssertFalse(crashedReport.isHealthy)
+        XCTAssertNotNil(crashedReport.errorSummary)
+        XCTAssertFalse(EnvironmentDoctor.isMakeMKVActiveReady(libraryOK: true, probe: crashedReport))
+
+        // "Status: Not enabled" must map to .disabled (never falsely .enabled).
+        let notEnabledOutput = """
+        MSG:1004,0,1,"LibreDrive Information - Status: Not enabled","LibreDrive Information - Status: Not enabled"
+        DRV:0,2,999,1,"BD-RE PIONEER BD-RW BDR-XD08U 1.01","DISC","/dev/rdisk4"
+        """
+        let notEnabledReport = MakeMKVRobotParser.parse(output: notEnabledOutput)
+        XCTAssertEqual(notEnabledReport.drives.first?.libreDriveStatus, .disabled)
+
+        // Escaped quotes inside CSV fields must not break field splitting.
+        let fields = MakeMKVRobotParser.parseCSVFields(#"1004,0,1,"Drive \"A\", rev 1","raw""#)
+        XCTAssertEqual(fields.count, 5)
+        XCTAssertEqual(fields[3], #"Drive "A", rev 1"#)
     }
 
     // MARK: - OpticalHardwareInspector & DecryptionErrorAdvisor
@@ -139,10 +207,21 @@ final class Phase2DoctorTests: XCTestCase {
 
     func testDecryptionErrorAdvisorMappings() {
         XCTAssertNotNil(DecryptionErrorAdvisor.advise(rawError: "Evaluation period has expired"))
-        XCTAssertNotNil(DecryptionErrorAdvisor.advise(rawError: "AACS MMC Failure", aacsErrorCode: -5))
+        XCTAssertNotNil(DecryptionErrorAdvisor.advise(rawError: "MSG:5050,0,0,expired"))
+        XCTAssertNil(DecryptionErrorAdvisor.advise(rawError: "Failed to open 05050.mpls"), "05050.mpls must not false-match MakeMKV 5050")
+
+        // BD_AACS_MMC_FAILED == -6, BD_AACS_CERT_REVOKED == -5.
+        let mmcAdvice = DecryptionErrorAdvisor.advise(rawError: "AACS error", aacsErrorCode: -6)
+        XCTAssertTrue(mmcAdvice?.title.contains("MMC") ?? false)
+        let revokedAdvice = DecryptionErrorAdvisor.advise(rawError: "AACS error", aacsErrorCode: -5)
+        XCTAssertTrue(revokedAdvice?.title.contains("MakeMKV") ?? false)
+
+        // TCC EPERM must NOT be masked when isUHD == true.
+        let uhdEperm = DecryptionErrorAdvisor.advise(rawError: "Operation not permitted (EPERM)", isUHD: true)
+        XCTAssertTrue(uhdEperm?.title.contains("TCC") ?? false)
+
         XCTAssertNotNil(DecryptionErrorAdvisor.advise(rawError: "Host certificate revoked", isUHD: true))
         XCTAssertNotNil(DecryptionErrorAdvisor.advise(rawError: "ILLEGAL REQUEST: MEDIA REGION CODE IS MISMATCHED"))
-        XCTAssertNotNil(DecryptionErrorAdvisor.advise(rawError: "Operation not permitted (EPERM)"))
         XCTAssertNotNil(DecryptionErrorAdvisor.advise(rawError: "Failed to open dvd://"))
     }
 
@@ -152,6 +231,18 @@ final class Phase2DoctorTests: XCTestCase {
         XCTAssertTrue(report.items.contains(where: { $0.id == "libmpv" && $0.severity == .ok }))
         XCTAssertTrue(report.items.contains(where: { $0.id == "libbluray" && $0.severity == .ok }))
         XCTAssertTrue(report.items.contains(where: { $0.id == "bdj-java" }))
+    }
+
+    func testBDJCapabilityRequiresBothCompatibleJDKAndJARs() {
+        let okJava = EnvironmentDoctor.evaluateBDJJavaVersion(17, architectures: [.arm64])
+        let missingJars = DiagnosticItem(id: "bdj-jars", title: "JARs", severity: .info, summary: "missing")
+        let okJars = DiagnosticItem(id: "bdj-jars", title: "JARs", severity: .ok, summary: "ready")
+
+        XCTAssertNotEqual(EnvironmentDoctor.evaluateBDJCapability(javaItem: okJava, jarItem: missingJars).severity, .ok)
+        XCTAssertEqual(EnvironmentDoctor.evaluateBDJCapability(javaItem: okJava, jarItem: okJars).severity, .ok)
+
+        let java24 = EnvironmentDoctor.evaluateBDJJavaVersion(24, architectures: [.arm64])
+        XCTAssertEqual(EnvironmentDoctor.evaluateBDJCapability(javaItem: java24, jarItem: okJars).severity, .error)
     }
 
     func testKeyDBDiagnosticGreenWhenMakeMKVReady() {

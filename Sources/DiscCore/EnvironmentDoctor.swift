@@ -78,9 +78,44 @@ public struct EnvironmentDoctor: Sendable {
         return firstInt
     }
 
-    /// Evaluates whether a JDK major version is compatible with `libbluray` BD-J menus.
-    /// Java 24+ removed `SecurityManager` (JEP 486), breaking BD-J at runtime.
-    public static func evaluateBDJJavaVersion(_ majorVersion: Int?) -> DiagnosticItem {
+    /// Resolves candidate Homebrew installation prefixes in priority order (`HOMEBREW_PREFIX`, `/opt/homebrew`, `/usr/local`).
+    public static func homebrewSearchPrefixes(
+        environment: [String: String] = ProcessRunner.environmentSnapshot()
+    ) -> [String] {
+        var prefixes: [String] = []
+        if let envPrefix = environment["HOMEBREW_PREFIX"], !envPrefix.isEmpty {
+            let trimmed = envPrefix.hasSuffix("/") && envPrefix.count > 1 ? String(envPrefix.dropLast()) : envPrefix
+            prefixes.append(trimmed)
+        }
+        for fallback in ["/opt/homebrew", "/usr/local"] where !prefixes.contains(fallback) {
+            prefixes.append(fallback)
+        }
+        return prefixes
+    }
+
+    /// Resolves an existing relative path under Homebrew (e.g. `lib/libaacs.dylib`, `bin/mkvmerge`).
+    public static func resolveHomebrewPath(
+        relativePath: String,
+        requireExecutable: Bool = false,
+        environment: [String: String] = ProcessRunner.environmentSnapshot()
+    ) -> String? {
+        let fm = FileManager.default
+        let trimmed = relativePath.hasPrefix("/") ? String(relativePath.dropFirst()) : relativePath
+        for prefix in homebrewSearchPrefixes(environment: environment) {
+            let candidate = "\(prefix)/\(trimmed)"
+            if requireExecutable ? fm.isExecutableFile(atPath: candidate) : fm.fileExists(atPath: candidate) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    /// Evaluates whether a JDK major version (and optional Mach-O architectures) is compatible with
+    /// `libbluray` BD-J menus. Enforces Apple Silicon `arm64` JDK 11–23 (rejects Java 8 and Java 24+).
+    public static func evaluateBDJJavaVersion(
+        _ majorVersion: Int?,
+        architectures: Set<MachOArchitecture>? = nil
+    ) -> DiagnosticItem {
         guard let major = majorVersion else {
             return DiagnosticItem(
                 id: "bdj-java",
@@ -88,6 +123,18 @@ public struct EnvironmentDoctor: Sendable {
                 severity: .info,
                 summary: "未检测到 JDK（可选，仅 BD-J 蓝光交互菜单需要）",
                 detail: "如需体验日版 BD-J 菜单，请安装 Apple Silicon arm64 版 JDK 11 或 JDK 17 LTS；默认标题模式无需 Java。"
+            )
+        }
+        if let archs = architectures, !archs.contains(.arm64) {
+            let detected = archs.isEmpty
+                ? "无法解析有效 Mach-O 头部"
+                : archs.map(\.rawValue).sorted().joined(separator: ", ")
+            return DiagnosticItem(
+                id: "bdj-java",
+                title: "BD-J Java Runtime (Phase 4)",
+                severity: .error,
+                summary: "检测到 Java \(major)，但缺少 Apple Silicon arm64 架构（\(detected)）",
+                detail: "libbluray 通过进程内 dlopen 加载 libjvm.dylib，必须使用 Apple Silicon arm64 版 JDK 11 或 JDK 17 LTS。"
             )
         }
         if major >= 24 {
@@ -99,33 +146,37 @@ public struct EnvironmentDoctor: Sendable {
                 detail: "请改用 Apple Silicon arm64 版 JDK 11 或 JDK 17 LTS（如 Eclipse Temurin 17）。"
             )
         }
-        if major >= 8 && major <= 23 {
+        if major >= 11 && major <= 23 {
             let recommended = (major == 11 || major == 17) ? "推荐 LTS" : "兼容"
             return DiagnosticItem(
                 id: "bdj-java",
                 title: "BD-J Java Runtime (Phase 4)",
                 severity: .ok,
-                summary: "检测到 Java \(major)（\(recommended)）",
-                detail: "兼容 libbluray BD-J 运行时。"
+                summary: "检测到 arm64 Java \(major)（\(recommended)）",
+                detail: "兼容 libbluray BD-J 运行时（需同时具备 libbluray BD-J JAR）。"
             )
         }
         return DiagnosticItem(
             id: "bdj-java",
             title: "BD-J Java Runtime (Phase 4)",
             severity: .warning,
-            summary: "Java \(major) 版本过低",
-            detail: "建议升级为 arm64 JDK 11 或 JDK 17 LTS。"
+            summary: "Java \(major) 版本过低（BD-J 需要 arm64 JDK 11–23）",
+            detail: "请升级为 Apple Silicon arm64 版 JDK 11 或 JDK 17 LTS（Java 8 不受支持）。"
         )
     }
 
     /// Evaluates `libaacs` installed version against the MR !19 Darwin SCSI CDB fix (`>= 0.12.0`).
+    /// Fails closed (`.error`) if `architectures` is empty (corrupt/unreadable/non-Mach-O) or lacks `.arm64`.
     public static func evaluateLibAACSVersion(_ version: SemanticVersion?, architectures: Set<MachOArchitecture>) -> DiagnosticItem {
-        if !architectures.isEmpty && !architectures.contains(.arm64) {
+        if !architectures.contains(.arm64) {
+            let detailSummary = architectures.isEmpty
+                ? "无法解析有效 Mach-O 头部（文件可能已损坏或无权读取）"
+                : "仅包含 \(architectures.map(\.rawValue).sorted().joined(separator: ", "))，缺少 arm64"
             return DiagnosticItem(
                 id: "libaacs",
                 title: "开源 libaacs (AACS 1.x)",
                 severity: .error,
-                summary: "架构不匹配：仅包含 \(architectures.map(\.rawValue).joined(separator: ", "))，缺少 arm64",
+                summary: "架构不匹配：\(detailSummary)",
                 detail: "请在 Apple Silicon 原生终端执行 `brew install libaacs` 安装 arm64 版本。"
             )
         }
@@ -155,7 +206,8 @@ public struct EnvironmentDoctor: Sendable {
     /// BD+, and 4K UHD), so this reports `.ok` (green) with an explanatory note.
     public static func evaluateKeyDBStatus(_ keyDB: KeyDBStatus, makeMKVReady: Bool) -> DiagnosticItem {
         if keyDB.exists {
-            let detail = "路径：\(keyDB.fileURL?.path ?? "") · PK: \(keyDB.processingKeyCount) · HC: \(keyDB.hostCertificateCount) · 碟片条目: \(keyDB.discEntryCount)"
+            let dkPart = keyDB.deviceKeyCount > 0 ? " · DK: \(keyDB.deviceKeyCount)" : ""
+            let detail = "路径：\(keyDB.fileURL?.path ?? "") · PK: \(keyDB.processingKeyCount) · HC: \(keyDB.hostCertificateCount)\(dkPart) · 碟片条目: \(keyDB.discEntryCount)"
             if !keyDB.hasUsableKeys {
                 return DiagnosticItem(
                     id: "keydb",
@@ -208,8 +260,70 @@ public struct EnvironmentDoctor: Sendable {
         )
     }
 
+    /// Evaluates BD-J capability readiness requiring BOTH a compatible arm64 JDK 11–23 AND co-located BD-J JARs.
+    public static func evaluateBDJCapability(
+        javaItem: DiagnosticItem,
+        jarItem: DiagnosticItem
+    ) -> CapabilityReadiness {
+        if javaItem.severity == .ok && jarItem.severity == .ok {
+            return CapabilityReadiness(
+                id: "cap-bdj",
+                title: "BD-J 菜单 (Phase 4)",
+                severity: .ok,
+                statusText: "JDK 与 BD-J JAR 就绪"
+            )
+        }
+        if javaItem.severity == .error {
+            return CapabilityReadiness(
+                id: "cap-bdj",
+                title: "BD-J 菜单 (Phase 4)",
+                severity: .error,
+                statusText: "JDK 不兼容"
+            )
+        }
+        if javaItem.severity == .warning {
+            return CapabilityReadiness(
+                id: "cap-bdj",
+                title: "BD-J 菜单 (Phase 4)",
+                severity: .warning,
+                statusText: "JDK 版本过低 (需 11–23)"
+            )
+        }
+        if javaItem.severity == .ok {
+            return CapabilityReadiness(
+                id: "cap-bdj",
+                title: "BD-J 菜单 (Phase 4)",
+                severity: .info,
+                statusText: "缺少 BD-J JAR (可选)"
+            )
+        }
+        return CapabilityReadiness(
+            id: "cap-bdj",
+            title: "BD-J 菜单 (Phase 4)",
+            severity: .info,
+            statusText: "未装 JDK / JAR (可选)"
+        )
+    }
+
+    /// Evaluates whether MakeMKV is actively healthy given baseline library check and optional deep probe.
+    public static func isMakeMKVActiveReady(
+        libraryOK: Bool,
+        probe: MakeMKVProbeReport?
+    ) -> Bool {
+        guard libraryOK else { return false }
+        if let probe {
+            return probe.isHealthy
+        }
+        return true
+    }
+
     /// Runs fast, synchronous baseline checks (no subprocess calls; ideal for startup and CI tests).
     public func runBaselineChecks(drives: [OpticalDrive] = []) -> [DiagnosticItem] {
+        let keyDB = KeyDBInspector.inspectInstalled()
+        return runBaselineChecks(drives: drives, keyDB: keyDB)
+    }
+
+    private func runBaselineChecks(drives: [OpticalDrive], keyDB: KeyDBStatus) -> [DiagnosticItem] {
         let fm = FileManager.default
         var items: [DiagnosticItem] = []
 
@@ -252,11 +366,11 @@ public struct EnvironmentDoctor: Sendable {
             )
         )
 
-        // MakeMKV libmmbd_new.dylib + Mach-O arm64 check
+        // MakeMKV libmmbd_new.dylib + Mach-O arm64 check (fail-closed on empty/corrupt header)
         let makeMKVPath = DecryptionBridge.defaultMakeMKVLibrary
         if fm.fileExists(atPath: makeMKVPath) {
             let archs = MachOInspector.architectures(atPath: makeMKVPath)
-            if archs.contains(.arm64) || archs.isEmpty {
+            if archs.contains(.arm64) {
                 items.append(
                     DiagnosticItem(
                         id: "makemkv",
@@ -267,12 +381,15 @@ public struct EnvironmentDoctor: Sendable {
                     )
                 )
             } else {
+                let archSummary = archs.isEmpty
+                    ? "无法解析有效 Mach-O 头部（文件损坏或无权读取）"
+                    : "缺少 arm64 架构（当前：\(archs.map(\.rawValue).sorted().joined(separator: ", "))）"
                 items.append(
                     DiagnosticItem(
                         id: "makemkv",
                         title: "MakeMKV (libmmbd_new)",
                         severity: .error,
-                        summary: "libmmbd_new.dylib 缺少 arm64 架构（当前：\(archs.map(\.rawValue).joined(separator: ", "))）",
+                        summary: "libmmbd_new.dylib \(archSummary)",
                         detail: "请下载最新版 Apple Silicon Universal MakeMKV 并安装至 /Applications/MakeMKV.app。"
                     )
                 )
@@ -290,8 +407,7 @@ public struct EnvironmentDoctor: Sendable {
         }
 
         // Homebrew libaacs + version >= 0.12.0 + Mach-O arm64 check
-        let libaacsPath = DecryptionBridge.defaultHomebrewAACS
-        if fm.fileExists(atPath: libaacsPath) {
+        if let libaacsPath = Self.resolveHomebrewPath(relativePath: "lib/libaacs.dylib") {
             let archs = MachOInspector.architectures(atPath: libaacsPath)
             let version = MachOInspector.homebrewVersion(atPath: libaacsPath, formulaName: "libaacs")
             items.append(Self.evaluateLibAACSVersion(version, architectures: archs))
@@ -307,23 +423,24 @@ public struct EnvironmentDoctor: Sendable {
         }
 
         // KEYDB.cfg inspection (green/unneeded when arm64 MakeMKV libmmbd_new is installed)
-        let keyDB = KeyDBInspector.inspectInstalled()
         let makeMKVLibReady = items.first(where: { $0.id == "makemkv" })?.severity == .ok
         items.append(Self.evaluateKeyDBStatus(keyDB, makeMKVReady: makeMKVLibReady))
 
-        // libdvdcss Mach-O arm64 check
-        let dvdcssPath = "/opt/homebrew/lib/libdvdcss.2.dylib"
-        if fm.fileExists(atPath: dvdcssPath) {
+        // libdvdcss Mach-O arm64 check (fail-closed on empty/corrupt header)
+        if let dvdcssPath = Self.resolveHomebrewPath(relativePath: "lib/libdvdcss.2.dylib") {
             let archs = MachOInspector.architectures(atPath: dvdcssPath)
-            let arm64OK = archs.contains(.arm64) || archs.isEmpty
+            let arm64OK = archs.contains(.arm64)
+            let failureSummary = archs.isEmpty
+                ? "libdvdcss 无法解析有效 Mach-O 头部，请重装 Apple Silicon Homebrew 版本"
+                : "libdvdcss 缺少 arm64 架构，请重装 Apple Silicon Homebrew 版本"
             items.append(
                 DiagnosticItem(
                     id: "libdvdcss",
                     title: "libdvdcss (日版 2 区 DVD / CSS)",
                     severity: arm64OK ? .ok : .error,
                     summary: arm64OK
-                        ? "已安装 /opt/homebrew/lib/libdvdcss.2.dylib（含 arm64）"
-                        : "libdvdcss 缺少 arm64 架构，请重装 Apple Silicon Homebrew 版本",
+                        ? "已安装 \(dvdcssPath)（含 arm64）"
+                        : failureSummary,
                     detail: "完整 dvd:// 播放还需通过 scripts/build-deps.sh 启用 libdvdnav。"
                 )
             )
@@ -380,19 +497,19 @@ public struct EnvironmentDoctor: Sendable {
     }
 
     /// Runs full asynchronous diagnostics including watchdog-protected `makemkvcon -r info list`,
-    /// BD-J Java version probe, and Phase 5 tool availability checks.
+    /// BD-J Java version + arm64 architecture probe, and Phase 5 tool availability checks.
     public func runFullDiagnostics(
         drives: [OpticalDrive] = [],
         runMakeMKVProbe: Bool = true
     ) async -> EnvironmentDiagnosticReport {
-        var items = runBaselineChecks(drives: drives)
         let keyDB = KeyDBInspector.inspectInstalled()
+        var items = runBaselineChecks(drives: drives, keyDB: keyDB)
 
-        async let javaMajorTask = OpticalHardwareInspector.probeJavaMajorVersion()
+        async let javaRuntimeTask = OpticalHardwareInspector.probeJavaRuntime()
         let makeMKVReport: MakeMKVProbeReport? = runMakeMKVProbe
             ? await MakeMKVProbeRunner.run()
             : nil
-        let javaMajor = await javaMajorTask
+        let javaRuntime = await javaRuntimeTask
 
         // Append MakeMKV deep probe results
         if let probe = makeMKVReport, probe.isInstalled {
@@ -435,24 +552,26 @@ public struct EnvironmentDoctor: Sendable {
             }
         }
 
-        // Re-evaluate KEYDB status with deep MakeMKV authorization result so expired/too-old MakeMKV
-        // does not falsely mark KEYDB as covered.
+        // Re-evaluate KEYDB status with deep MakeMKV authorization result so expired/too-old/crashed/timed-out
+        // MakeMKV never falsely marks KEYDB as covered.
         let makeMKVLibOK = items.first(where: { $0.id == "makemkv" })?.severity == .ok
-        let makeMKVActiveOK = makeMKVLibOK
-            && !(makeMKVReport?.isEvaluationExpired ?? false)
-            && !(makeMKVReport?.isVersionTooOld ?? false)
+        let makeMKVActiveOK = Self.isMakeMKVActiveReady(libraryOK: makeMKVLibOK, probe: makeMKVReport)
         if let keyDBIdx = items.firstIndex(where: { $0.id == "keydb" }) {
             items[keyDBIdx] = Self.evaluateKeyDBStatus(keyDB, makeMKVReady: makeMKVActiveOK)
         }
 
         // Append BD-J Java & JAR evaluation
-        let javaItem = Self.evaluateBDJJavaVersion(javaMajor)
+        let javaItem = Self.evaluateBDJJavaVersion(
+            javaRuntime?.majorVersion,
+            architectures: javaRuntime?.architectures
+        )
+        let jarItem = BDJEnvironmentBridge().evaluateJarReadiness()
         items.append(javaItem)
-        items.append(BDJEnvironmentBridge().evaluateJarReadiness())
+        items.append(jarItem)
 
         // Phase 5 tool checks preview
         let fm = FileManager.default
-        let hasMkvmerge = fm.isExecutableFile(atPath: "/opt/homebrew/bin/mkvmerge")
+        let hasMkvmerge = Self.resolveHomebrewPath(relativePath: "bin/mkvmerge", requireExecutable: true) != nil
         let hasNewfsUDF = fm.isExecutableFile(atPath: "/sbin/newfs_udf")
         let hasDrutil = fm.isExecutableFile(atPath: "/usr/bin/drutil")
         items.append(
@@ -469,7 +588,8 @@ public struct EnvironmentDoctor: Sendable {
             items: items,
             keyDB: keyDB,
             makeMKVProbe: makeMKVReport,
-            javaItem: javaItem
+            javaItem: javaItem,
+            jarItem: jarItem
         )
 
         return EnvironmentDiagnosticReport(
@@ -484,10 +604,11 @@ public struct EnvironmentDoctor: Sendable {
         items: [DiagnosticItem],
         keyDB: KeyDBStatus,
         makeMKVProbe: MakeMKVProbeReport?,
-        javaItem: DiagnosticItem
+        javaItem: DiagnosticItem,
+        jarItem: DiagnosticItem
     ) -> [CapabilityReadiness] {
         let makeMKVLibOK = items.first(where: { $0.id == "makemkv" })?.severity == .ok
-        let makeMKVActiveOK = makeMKVLibOK && !(makeMKVProbe?.isEvaluationExpired ?? false) && !(makeMKVProbe?.isVersionTooOld ?? false)
+        let makeMKVActiveOK = Self.isMakeMKVActiveReady(libraryOK: makeMKVLibOK, probe: makeMKVProbe)
         let libaacsOK = items.first(where: { $0.id == "libaacs" })?.severity == .ok
         let dvdcssOK = items.first(where: { $0.id == "libdvdcss" })?.severity == .ok
 
@@ -525,13 +646,8 @@ public struct EnvironmentDoctor: Sendable {
             statusText: dvdcssOK ? "libdvdcss 就绪" : "需安装 libdvdcss"
         )
 
-        // 4. BD-J Interactive Menus
-        let bdj = CapabilityReadiness(
-            id: "cap-bdj",
-            title: "BD-J 菜单 (Phase 4)",
-            severity: javaItem.severity,
-            statusText: javaItem.severity == .ok ? "JDK 兼容" : (javaItem.severity == .error ? "Java 24+ 冲突" : "未装 JDK (可选)")
-        )
+        // 4. BD-J Interactive Menus (requires BOTH compatible arm64 JDK 11–23 AND BD-J JARs)
+        let bdj = Self.evaluateBDJCapability(javaItem: javaItem, jarItem: jarItem)
 
         return [bd1080, uhd, dvd, bdj]
     }

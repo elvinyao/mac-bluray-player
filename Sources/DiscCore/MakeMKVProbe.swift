@@ -81,11 +81,16 @@ public struct MakeMKVProbeReport: Sendable, Codable, Equatable {
         self.rawMessages = rawMessages
         self.errorSummary = errorSummary
     }
+
+    /// True only when MakeMKV is installed, executed cleanly without timeout/error, and is authorized/up-to-date.
+    public var isHealthy: Bool {
+        isInstalled && errorSummary == nil && !timedOut && !isEvaluationExpired && !isVersionTooOld
+    }
 }
 
 /// Pure robot-mode parser for `makemkvcon -r --progress=-same info list` output.
 public enum MakeMKVRobotParser {
-    public static func parse(output: String, timedOut: Bool = false) -> MakeMKVProbeReport {
+    public static func parse(output: String, timedOut: Bool = false, exitCode: Int32 = 0) -> MakeMKVProbeReport {
         var version: String?
         var isEvaluationExpired = false
         var isVersionTooOld = false
@@ -122,12 +127,12 @@ public enum MakeMKVRobotParser {
                     busEncryptionWarning = true
                 }
                 if lower.contains("libredrive") || lower.contains("status: enabled") || lower.contains("status: possible") || lower.contains("status: disabled") {
-                    if lower.contains("status: enabled") || lower.contains("libredrive information") && lower.contains("enabled") {
-                        detectedLibreDrive = .enabled
+                    if lower.contains("status: disabled") || lower.contains("not supported") || lower.contains("not enabled") {
+                        detectedLibreDrive = .disabled
                     } else if lower.contains("status: possible") || (lower.contains("possible") && lower.contains("firmware")) {
                         detectedLibreDrive = .possible
-                    } else if lower.contains("status: disabled") || lower.contains("not supported") {
-                        detectedLibreDrive = .disabled
+                    } else if lower.contains("status: enabled") || (lower.contains("libredrive information") && lower.contains("enabled")) {
+                        detectedLibreDrive = .enabled
                     }
                 }
                 if lower.contains("drive platform:") {
@@ -196,6 +201,8 @@ public enum MakeMKVRobotParser {
             errorSummary = "MakeMKV Beta Key / 试用期已过期，libmmbd_new 会静默失效。请在 MakeMKV 中更新最新 Beta Key 或输入永久授权。"
         } else if isVersionTooOld {
             errorSummary = "MakeMKV 版本过旧，请前往 makemkv.com 更新至最新版本。"
+        } else if exitCode != 0 {
+            errorSummary = "makemkvcon 异常退出（exit code \(exitCode)），请检查 MakeMKV 安装完整性或系统权限。"
         }
 
         return MakeMKVProbeReport(
@@ -274,7 +281,7 @@ public enum MakeMKVRobotParser {
         return after.isEmpty ? nil : after
     }
 
-    /// Parses comma-separated MakeMKV robot fields respecting double quotes.
+    /// Parses comma-separated MakeMKV robot fields respecting double quotes and backslash escapes (`\"`, `\\`).
     public static func parseCSVFields(_ input: String) -> [String] {
         var fields: [String] = []
         var current = ""
@@ -282,7 +289,25 @@ public enum MakeMKVRobotParser {
         var iterator = input.makeIterator()
 
         while let ch = iterator.next() {
-            if ch == "\"" {
+            if inQuotes && ch == "\\" {
+                if let escaped = iterator.next() {
+                    switch escaped {
+                    case "\"", "\\":
+                        current.append(escaped)
+                    case "n":
+                        current.append("\n")
+                    case "r":
+                        current.append("\r")
+                    case "t":
+                        current.append("\t")
+                    default:
+                        current.append("\\")
+                        current.append(escaped)
+                    }
+                } else {
+                    current.append("\\")
+                }
+            } else if ch == "\"" {
                 inQuotes.toggle()
             } else if ch == "," && !inQuotes {
                 fields.append(current)
@@ -323,6 +348,10 @@ public enum MakeMKVProbeRunner {
                 errorSummary: "无法启动 makemkvcon：\(launchError)"
             )
         }
-        return MakeMKVRobotParser.parse(output: result.outputString, timedOut: result.timedOut)
+        return MakeMKVRobotParser.parse(
+            output: result.outputString,
+            timedOut: result.timedOut,
+            exitCode: result.exitCode
+        )
     }
 }
