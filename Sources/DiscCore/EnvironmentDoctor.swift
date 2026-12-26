@@ -150,6 +150,64 @@ public struct EnvironmentDoctor: Sendable {
         )
     }
 
+    /// Evaluates `KEYDB.cfg` readiness, taking into account whether MakeMKV (`libmmbd_new`) is active.
+    /// When MakeMKV is installed and authorized, `KEYDB.cfg` is unnecessary (MakeMKV covers AACS 1.x/2.x,
+    /// BD+, and 4K UHD), so this reports `.ok` (green) with an explanatory note.
+    public static func evaluateKeyDBStatus(_ keyDB: KeyDBStatus, makeMKVReady: Bool) -> DiagnosticItem {
+        if keyDB.exists {
+            let detail = "路径：\(keyDB.fileURL?.path ?? "") · PK: \(keyDB.processingKeyCount) · HC: \(keyDB.hostCertificateCount) · 碟片条目: \(keyDB.discEntryCount)"
+            if !keyDB.hasUsableKeys {
+                return DiagnosticItem(
+                    id: "keydb",
+                    title: "KEYDB.cfg (AACS 1.x 密钥库)",
+                    severity: makeMKVReady ? .ok : .warning,
+                    summary: makeMKVReady
+                        ? "无需配置（已由 MakeMKV libmmbd_new 接管解密）"
+                        : "文件存在但未解析到有效密钥条目",
+                    detail: makeMKVReady
+                        ? "当前已安装并启用 MakeMKV（完整支持最新 AACS 1.x/2.x、BD+ 与 4K UHD），无需依赖 KEYDB.cfg。\(detail)"
+                        : detail
+                )
+            }
+            if keyDB.isStale {
+                return DiagnosticItem(
+                    id: "keydb",
+                    title: "KEYDB.cfg (AACS 1.x 密钥库)",
+                    severity: makeMKVReady ? .ok : .warning,
+                    summary: makeMKVReady
+                        ? "已由 MakeMKV 接管（本地 KEYDB.cfg 超过 180 天，可忽略）"
+                        : "已安装（超过 180 天未更新，部分新盘可能无密钥）",
+                    detail: detail
+                )
+            }
+            return DiagnosticItem(
+                id: "keydb",
+                title: "KEYDB.cfg (AACS 1.x 密钥库)",
+                severity: .ok,
+                summary: "已就绪（含 \(keyDB.discEntryCount) 条碟片密钥 / \(keyDB.processingKeyCount) 条 PK）",
+                detail: detail
+            )
+        }
+
+        if makeMKVReady {
+            return DiagnosticItem(
+                id: "keydb",
+                title: "KEYDB.cfg (AACS 1.x 密钥库)",
+                severity: .ok,
+                summary: "无需配置（已安装 MakeMKV，由 libmmbd_new 自动接管解密）",
+                detail: "已检测到 MakeMKV（支持最新 AACS 1.x/2.x、BD+ 与 4K UHD），完全不需要再配置 KEYDB.cfg；仅在改用开源 libaacs 后端时才需导入。"
+            )
+        }
+
+        return DiagnosticItem(
+            id: "keydb",
+            title: "KEYDB.cfg (AACS 1.x 密钥库)",
+            severity: .info,
+            summary: "未检测到 KEYDB.cfg（若使用 MakeMKV 可忽略）",
+            detail: "可点击上方「导入 KEYDB.cfg…」将自备密钥导入至 ~/Library/Preferences/aacs/KEYDB.cfg。"
+        )
+    }
+
     /// Runs fast, synchronous baseline checks (no subprocess calls; ideal for startup and CI tests).
     public func runBaselineChecks(drives: [OpticalDrive] = []) -> [DiagnosticItem] {
         let fm = FileManager.default
@@ -248,52 +306,10 @@ public struct EnvironmentDoctor: Sendable {
             )
         }
 
-        // KEYDB.cfg inspection
+        // KEYDB.cfg inspection (green/unneeded when arm64 MakeMKV libmmbd_new is installed)
         let keyDB = KeyDBInspector.inspectInstalled()
-        if keyDB.exists {
-            let detail = "路径：\(keyDB.fileURL?.path ?? "") · PK: \(keyDB.processingKeyCount) · HC: \(keyDB.hostCertificateCount) · 碟片条目: \(keyDB.discEntryCount)"
-            if !keyDB.hasUsableKeys {
-                items.append(
-                    DiagnosticItem(
-                        id: "keydb",
-                        title: "KEYDB.cfg (AACS 1.x 密钥库)",
-                        severity: .warning,
-                        summary: "文件存在但未解析到有效密钥条目",
-                        detail: detail
-                    )
-                )
-            } else if keyDB.isStale {
-                items.append(
-                    DiagnosticItem(
-                        id: "keydb",
-                        title: "KEYDB.cfg (AACS 1.x 密钥库)",
-                        severity: .warning,
-                        summary: "已安装（超过 180 天未更新，部分新盘可能无密钥）",
-                        detail: detail
-                    )
-                )
-            } else {
-                items.append(
-                    DiagnosticItem(
-                        id: "keydb",
-                        title: "KEYDB.cfg (AACS 1.x 密钥库)",
-                        severity: .ok,
-                        summary: "已就绪（含 \(keyDB.discEntryCount) 条碟片密钥 / \(keyDB.processingKeyCount) 条 PK）",
-                        detail: detail
-                    )
-                )
-            }
-        } else {
-            items.append(
-                DiagnosticItem(
-                    id: "keydb",
-                    title: "KEYDB.cfg (AACS 1.x 密钥库)",
-                    severity: .info,
-                    summary: "未检测到 KEYDB.cfg（若使用 MakeMKV 可忽略）",
-                    detail: "可点击上方「导入 KEYDB.cfg…」将自备密钥导入至 ~/Library/Preferences/aacs/KEYDB.cfg。"
-                )
-            )
-        }
+        let makeMKVLibReady = items.first(where: { $0.id == "makemkv" })?.severity == .ok
+        items.append(Self.evaluateKeyDBStatus(keyDB, makeMKVReady: makeMKVLibReady))
 
         // libdvdcss Mach-O arm64 check
         let dvdcssPath = "/opt/homebrew/lib/libdvdcss.2.dylib"
@@ -417,6 +433,16 @@ public struct EnvironmentDoctor: Sendable {
                     )
                 )
             }
+        }
+
+        // Re-evaluate KEYDB status with deep MakeMKV authorization result so expired/too-old MakeMKV
+        // does not falsely mark KEYDB as covered.
+        let makeMKVLibOK = items.first(where: { $0.id == "makemkv" })?.severity == .ok
+        let makeMKVActiveOK = makeMKVLibOK
+            && !(makeMKVReport?.isEvaluationExpired ?? false)
+            && !(makeMKVReport?.isVersionTooOld ?? false)
+        if let keyDBIdx = items.firstIndex(where: { $0.id == "keydb" }) {
+            items[keyDBIdx] = Self.evaluateKeyDBStatus(keyDB, makeMKVReady: makeMKVActiveOK)
         }
 
         // Append BD-J Java & JAR evaluation
