@@ -153,4 +153,15 @@ final class Phase2DoctorTests: XCTestCase {
         XCTAssertTrue(report.items.contains(where: { $0.id == "libbluray" && $0.severity == .ok }))
         XCTAssertTrue(report.items.contains(where: { $0.id == "bdj-java" }))
     }
+
+    func testKeyDBDiagnosticGreenWhenMakeMKVReady() {
+        let missingKeyDB = KeyDBStatus(fileURL: nil, exists: false)
+        let withMakeMKV = EnvironmentDoctor.evaluateKeyDBStatus(missingKeyDB, makeMKVReady: true)
+        XCTAssertEqual(withMakeMKV.severity, .ok)
+        XCTAssertTrue(withMakeMKV.summary.contains("MakeMKV"))
+        XCTAssertTrue(withMakeMKV.detail?.contains("AACS") ?? false)
+
+        let withoutMakeMKV = EnvironmentDoctor.evaluateKeyDBStatus(missingKeyDB, makeMKVReady: false)
+        XCTAssertEqual(withoutMakeMKV.severity, .info)
+    }
 }
