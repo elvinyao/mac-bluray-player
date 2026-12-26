@@ -134,7 +134,7 @@ public enum UDFMasteringSpec {
         let forbiddenSet = Set(forbiddenStagingEntries)
         guard let enumerator = fm.enumerator(
             at: directory,
-            includingPropertiesForKeys: nil,
+            includingPropertiesForKeys: [.isDirectoryKey],
             options: []
         ) else {
             return 0
@@ -145,7 +145,10 @@ public enum UDFMasteringSpec {
             let name = itemURL.lastPathComponent
             if forbiddenSet.contains(name) || name.hasPrefix("._") {
                 targets.append(itemURL)
-                enumerator.skipDescendants()
+                let isDir = (try? itemURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                if isDir {
+                    enumerator.skipDescendants()
+                }
             }
         }
 
