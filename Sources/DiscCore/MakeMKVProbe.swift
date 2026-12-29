@@ -107,6 +107,8 @@ public enum MakeMKVRobotParser {
         var detectedPlatform: String?
         var detectedFirmware: String?
         var highestAACS: Int?
+        var sawDummyDiscOpenFailure = false
+        var sawDriveEnumeration = false
 
         output.enumerateLines { rawLine, _ in
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -117,6 +119,9 @@ public enum MakeMKVRobotParser {
                 let code = fields.first.flatMap { Int($0) } ?? 0
                 let message = fields.count >= 4 ? fields[3] : line
                 rawMessages.append(message)
+                if code == 5010 {
+                    sawDummyDiscOpenFailure = true
+                }
 
                 let lower = message.lowercased()
                 if version == nil, lower.contains("makemkv v") {
@@ -152,6 +157,8 @@ public enum MakeMKVRobotParser {
                     }
                 }
             } else if line.hasPrefix("DRV:") {
+                // Empty slots (`visible == 256`) still prove that drive enumeration ran.
+                sawDriveEnumeration = true
                 let fields = parseCSVFields(String(line.dropFirst(4)))
                 // DRV:index,visible,enabled,flags,"driveName","discName","deviceName"
                 guard fields.count >= 7,
@@ -200,12 +207,11 @@ public enum MakeMKVRobotParser {
         }
 
         let isSignalCrash = terminatedBySignal || exitCode < 0 || (exitCode >= 129 && exitCode <= 192)
-        // `makemkvcon -r info disc:9999` (or `info list`) intentionally targets a nonexistent dummy disc
-        // to enumerate optical drives and verify authorization. After emitting a clean startup banner
-        // (`MSG:1005` -> `version != nil`) with no expiry or version error, makemkvcon commonly exits with
-        // a non-zero status (e.g. 1 / 10 / 255) alongside `MSG:5010 Failed to open disc`. Only treat
-        // non-zero exit codes as fatal when the process crashed by signal or never started cleanly.
-        let sawCleanStartup = (version != nil)
+        // `info disc:9999` intentionally targets a nonexistent disc, so makemkvcon commonly exits non-zero
+        // (e.g. 1 / 10 / 255) after a successful probe. The startup banner alone does not prove success:
+        // also require evidence that the probe got as far as enumerating drives (`DRV:`) or failing to
+        // open the dummy disc (`MSG:5010`). Any other non-zero exit is a real failure.
+        let reachedDummyDiscProbe = (version != nil) && (sawDummyDiscOpenFailure || sawDriveEnumeration)
 
         var errorSummary: String?
         if timedOut {
@@ -216,7 +222,7 @@ public enum MakeMKVRobotParser {
             errorSummary = "MakeMKV 版本过旧，请前往 makemkv.com 更新至最新版本。"
         } else if isSignalCrash {
             errorSummary = "makemkvcon 异常崩溃（exit code \(exitCode)），请检查 MakeMKV 安装完整性或重新安装 MakeMKV。"
-        } else if exitCode != 0 && !sawCleanStartup {
+        } else if exitCode != 0 && !reachedDummyDiscProbe {
             errorSummary = "makemkvcon 异常退出（exit code \(exitCode)），请检查 MakeMKV 安装完整性或系统权限。"
         }
 

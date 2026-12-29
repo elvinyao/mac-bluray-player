@@ -204,6 +204,19 @@ final class Phase2DoctorTests: XCTestCase {
         XCTAssertFalse(signalCrashReport.isHealthy)
         XCTAssertNotNil(signalCrashReport.errorSummary)
 
+        // A startup banner alone must not excuse a non-zero exit: makemkvcon failed before probing drives.
+        let bannerOnlyReport = MakeMKVRobotParser.parse(output: startupThenSigsegv, exitCode: 1)
+        XCTAssertEqual(bannerOnlyReport.version, "v2.1.0")
+        XCTAssertFalse(bannerOnlyReport.isHealthy)
+        XCTAssertNotNil(bannerOnlyReport.errorSummary)
+        XCTAssertFalse(EnvironmentDoctor.isMakeMKVActiveReady(libraryOK: true, probe: bannerOnlyReport))
+
+        // Either `MSG:5010` or a `DRV:` line on its own proves the dummy-disc probe was reached.
+        for evidence in [#"MSG:5010,0,0,"Failed to open disc","Failed to open disc""#, #"DRV:0,256,999,0,"","","""#] {
+            let report = MakeMKVRobotParser.parse(output: startupThenSigsegv + "\n" + evidence, exitCode: 1)
+            XCTAssertTrue(report.isHealthy, "Expected healthy probe with evidence: \(evidence)")
+        }
+
         // Clean startup followed by expected "Failed to open disc" on dummy target (`disc:9999` / `list`)
         // commonly exits non-zero (e.g. 1 or 255) on real Macs and MUST still report healthy.
         let dummyDiscOutput = """
